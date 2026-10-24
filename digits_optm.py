@@ -3,7 +3,6 @@ import pandas as pd
 import numpy as np
 import os
 import gc
-import re
 import warnings
 import optuna
 from sklearn.datasets import load_digits
@@ -16,27 +15,39 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.metrics import accuracy_score
 
 warnings.filterwarnings('ignore')
+import logging
+logging.getLogger("apscheduler").setLevel(logging.CRITICAL)  # ruido de Eco2AI
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 # --- IMPORTACIÓN SEGURA DE AUDITORES ENERGÉTICOS ---
+# Herramientas compatibles con Windows sin GPU NVIDIA:
+#   1) CodeCarbon    pip install codecarbon
+#   2) Eco2AI        pip install eco2ai
+#   3) Fórmula       (Green Algorithms adaptada, usa psutil, que ya instala CodeCarbon)
 try:
     from codecarbon import EmissionsTracker
     CC_AVAILABLE = True
-except Exception:
+except Exception as e:
     CC_AVAILABLE = False
+    print(f"[AVISO] CodeCarbon no disponible: {type(e).__name__}: {e}")
+
+USAR_ECO2AI = True   # ponlo en False si Eco2AI da problemas en tu entorno
 
 try:
-    from carbontracker.tracker import CarbonTracker
-    CT_AVAILABLE = True
-except Exception:
-    CT_AVAILABLE = False
+    if not USAR_ECO2AI:
+        raise RuntimeError("desactivado manualmente (USAR_ECO2AI = False)")
+    import eco2ai
+    E2_AVAILABLE = True
+except Exception as e:
+    E2_AVAILABLE = False
+    print(f"[AVISO] Eco2AI no disponible: {type(e).__name__}: {e}")
 
 try:
-    from experiment_impact_tracker.compute_tracker import ImpactTracker
-    from experiment_impact_tracker.data_interface import DataInterface
-    IT_AVAILABLE = True
-except Exception:
-    IT_AVAILABLE = False
+    import psutil
+    FO_AVAILABLE = True
+except Exception as e:
+    FO_AVAILABLE = False
+    print(f"[AVISO] Estimación por fórmula no disponible (falta psutil): {type(e).__name__}: {e}")
 
 # --- CONFIGURACIÓN GENERAL ---
 N_RUNS = 5      # 5 ejecuciones independientes por cada modelo
@@ -44,21 +55,71 @@ N_TRIALS = 10   # Pruebas por estudio de Optuna
 EMISSIONS_DIR = "./emissions_logs"
 os.makedirs(EMISSIONS_DIR, exist_ok=True)
 
+# --- PARÁMETROS DE LA ESTIMACIÓN POR FÓRMULA ---
+# potencia (W) = TDP_CPU_W * uso_medio_CPU + RAM_usada_GB * W_POR_GB_RAM
+# energía (kWh) = potencia * tiempo * PUE / 1000 / 3600
+TDP_CPU_W = 15.0           # Intel Core i5-8350U (TDP 15 W); cámbialo si usas otra CPU
+W_POR_GB_RAM = 0.3725      # valor de referencia de Green Algorithms
+PUE = 1.0                  # 1.0 para un PC personal; ~1.5-1.7 si fuera un centro de datos
+FACTOR_CO2_G_KWH = 150.0   # g CO2 / kWh, ajústalo al mix eléctrico y año de referencia
+
+
 # --- FUNCIONES AUXILIARES ---
-def extraer_co2_carbontracker(log_dir):
-    """Extrae las emisiones en gramos desde el fichero de log de CarbonTracker"""
-    log_file = os.path.join(log_dir, "carbontracker_output.txt")
-    if not os.path.exists(log_file):
-        return 0.0
+def _aviso(tracker, fase, e):
+    """Muestra el error real en vez de tragárselo en silencio"""
+    print(f"  [AVISO] {tracker} falló en {fase}: {type(e).__name__}: {e}")
+
+
+# CodeCarbon
+def energia_codecarbon_kwh(tracker):
+    datos = getattr(tracker, "final_emissions_data", None)
+    if datos is not None and hasattr(datos, "energy_consumed"):
+        return float(datos.energy_consumed)
+    return float(getattr(tracker, "final_energy_consumed", 0.0) or 0.0)
+
+
+# Eco2AI
+def extraer_co2_eco2ai(csv_path):
+    """Devuelve (gramos CO2, kWh) de la última fila del CSV de Eco2AI"""
+    if not os.path.exists(csv_path):
+        print(f"  [AVISO] Eco2AI: no se generó {csv_path}")
+        return 0.0, 0.0
     try:
-        with open(log_file, "r") as f:
-            content = f.read()
-        matches = re.findall(r"([\d\.]+)\s*g", content)
-        if matches:
-            return float(matches[-1])
-    except Exception:
-        pass
-    return 0.0
+        d = pd.read_csv(csv_path)
+        ultima = d.iloc[-1]
+        co2_g = float(ultima["CO2_emissions(kg)"]) * 1000.0
+        kwh = float(ultima["power_consumption(kWh)"])
+        return co2_g, kwh
+    except Exception as e:
+        _aviso("Eco2AI", "lectura del CSV", e)
+        return 0.0, 0.0
+
+
+# Estimación por fórmula
+class EstimadorFormula:
+    """Estima energía y CO2 con TDP x uso real de CPU + RAM, sin hardware especial"""
+    def __init__(self):
+        self.proc = psutil.Process()
+        self.n_logicos = psutil.cpu_count(logical=True) or 1
+
+    def _cpu_segundos(self):
+        t = self.proc.cpu_times()
+        return (t.user + t.system
+                + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0))
+
+    def start(self):
+        self.t0 = time.perf_counter()
+        self.c0 = self._cpu_segundos()
+
+    def stop(self):
+        dt = max(time.perf_counter() - self.t0, 1e-9)
+        uso = (self._cpu_segundos() - self.c0) / (dt * self.n_logicos)
+        uso = min(max(uso, 0.0), 1.0)   # fracción media de la CPU usada por este proceso
+        ram_gb = self.proc.memory_info().rss / 1e9
+        potencia_w = TDP_CPU_W * uso + ram_gb * W_POR_GB_RAM
+        kwh = potencia_w * dt * PUE / 1000.0 / 3600.0
+        return kwh, kwh * FACTOR_CO2_G_KWH
+
 
 # --- OBJETIVOS DE OPTUNA ---
 def objective_dt(trial, X_tr, y_tr):
@@ -102,12 +163,15 @@ def instanciar_mejor_modelo(nombre, best_params):
         hidden_size = params.pop('hidden_layer_size')
         return MLPClassifier(hidden_layer_sizes=(hidden_size,), **params, solver='adam', max_iter=300, random_state=42, early_stopping=True)
 
+
 # --- MOTOR DE OPTIMIZACIÓN Y EXPERIMENTACIÓN ---
 def ejecutar_optimizacion_digits():
     print("\n" + "="*80)
     print(" OPTIMIZACIÓN DE HIPERPARÁMETROS CON OPTUNA (DATASET DIGITS)")
     print("="*80)
-    
+    print(f"Auditores disponibles -> CodeCarbon: {CC_AVAILABLE} | Eco2AI: {E2_AVAILABLE} | Fórmula: {FO_AVAILABLE}")
+    print(f"Fórmula: TDP={TDP_CPU_W} W | PUE={PUE} | Factor={FACTOR_CO2_G_KWH} g/kWh")
+
     # 1. Cargar y preparar datos
     data = load_digits()
     X, y = data.data, data.target
@@ -135,8 +199,11 @@ def ejecutar_optimizacion_digits():
         print("-" * 80)
 
         historico = {
-            "train_acc": [], "test_acc": [], "time": [], "energy_kwh": [],
-            "co2_cc": [], "co2_ct": [], "co2_it": [], "best_params": []
+            "train_acc": [], "test_acc": [], "time": [],
+            "energy_cc": [], "co2_cc": [],
+            "energy_e2": [], "co2_e2": [],
+            "energy_fo": [], "co2_fo": [],
+            "best_params": []
         }
 
         for r in range(N_RUNS):
@@ -144,27 +211,43 @@ def ejecutar_optimizacion_digits():
             os.makedirs(run_dir, exist_ok=True)
 
             # 1. Arrancar Trackers
+            # Orden: Eco2AI -> CodeCarbon -> Fórmula. Se paran en orden inverso, de modo que el
+            # arranque y la parada (lentos, varios segundos) de Eco2AI quedan FUERA de las
+            # ventanas de medición de los otros dos trackers.
+            tracker_e2 = None
+            e2_csv = os.path.join(run_dir, "eco2ai.csv")
+            if E2_AVAILABLE:
+                try:
+                    tracker_e2 = eco2ai.Tracker(
+                        project_name=id_exp,
+                        experiment_description=f"run_{r}",
+                        file_name=e2_csv,
+                        measure_period=1,        # por defecto 10 s; los runs son cortos
+                        alpha_2_code="ES",       # factor de emisión de España
+                        ignore_warnings=True,
+                    )
+                    tracker_e2.start()
+                except Exception as e:
+                    _aviso("Eco2AI", "arranque", e)
+                    tracker_e2 = None
+
             tracker_cc = None
             if CC_AVAILABLE:
                 try:
                     tracker_cc = EmissionsTracker(project_name=id_exp, output_dir=run_dir, log_level='error')
                     tracker_cc.start()
-                except Exception: tracker_cc = None
+                except Exception as e:
+                    _aviso("CodeCarbon", "arranque", e)
+                    tracker_cc = None
 
-            tracker_ct = None
-            if CT_AVAILABLE:
+            tracker_fo = None
+            if FO_AVAILABLE:
                 try:
-                    tracker_ct = CarbonTracker(epochs=1, log_dir=run_dir, verbose=False)
-                    tracker_ct.start()
-                    tracker_ct.epoch_start()
-                except Exception: tracker_ct = None
-
-            tracker_it = None
-            if IT_AVAILABLE:
-                try:
-                    tracker_it = ImpactTracker(run_dir)
-                    tracker_it.start()
-                except Exception: tracker_it = None
+                    tracker_fo = EstimadorFormula()
+                    tracker_fo.start()
+                except Exception as e:
+                    _aviso("Fórmula", "arranque", e)
+                    tracker_fo = None
 
             # 2. Ejecutar Estudio de Optuna
             start_time = time.perf_counter()
@@ -173,34 +256,32 @@ def ejecutar_optimizacion_digits():
             end_time = time.perf_counter()
             tiempo_ejecucion = end_time - start_time
 
-            # 3. Detener Trackers
-            cc_raw = 0.0
-            energy_kwh = 0.0
+            # 3. Detener Trackers y extraer energía (kWh) y CO2 (g)
+            kwh_fo, g_formula = 0.0, 0.0
+            if tracker_fo:
+                try:
+                    kwh_fo, g_formula = tracker_fo.stop()
+                except Exception as e:
+                    _aviso("Fórmula", "parada", e)
+
+            cc_raw, kwh_cc = 0.0, 0.0
             if tracker_cc:
                 try:
                     cc_raw = tracker_cc.stop()
-                    energy_kwh = getattr(tracker_cc, 'final_energy_consumed', 0.0)
-                except Exception: pass
-
-            if tracker_ct:
-                try:
-                    tracker_ct.epoch_end()
-                    tracker_ct.stop()
-                except Exception: pass
-
-            if tracker_it:
-                try: tracker_it.stop()
-                except Exception: pass
-
-            # 4. Extraer Métricas de CO2 (g)
+                    kwh_cc = energia_codecarbon_kwh(tracker_cc)
+                except Exception as e:
+                    _aviso("CodeCarbon", "parada", e)
             g_codecarbon = (cc_raw * 1000.0) if cc_raw else 0.0
-            g_carbontracker = extraer_co2_carbontracker(run_dir)
-            g_impacttracker = 0.0
-            if IT_AVAILABLE:
-                try: g_impacttracker = DataInterface([run_dir]).get_total_carbon_wasted()
-                except Exception: pass
 
-            # 5. Re-entrenar y evaluar el mejor modelo
+            g_eco2ai, kwh_e2 = 0.0, 0.0
+            if tracker_e2:
+                try:
+                    tracker_e2.stop()
+                    g_eco2ai, kwh_e2 = extraer_co2_eco2ai(e2_csv)
+                except Exception as e:
+                    _aviso("Eco2AI", "parada", e)
+
+            # 4. Re-entrenar y evaluar el mejor modelo
             best_params = study.best_params
             best_model = instanciar_mejor_modelo(nombre_modelo, best_params)
             best_model.fit(X_train_s, y_train)
@@ -211,15 +292,17 @@ def ejecutar_optimizacion_digits():
             historico["train_acc"].append(train_acc)
             historico["test_acc"].append(test_acc)
             historico["time"].append(tiempo_ejecucion)
-            historico["energy_kwh"].append(energy_kwh if energy_kwh else 0.0)
+            historico["energy_cc"].append(kwh_cc)
             historico["co2_cc"].append(g_codecarbon)
-            historico["co2_ct"].append(g_carbontracker)
-            historico["co2_it"].append(g_impacttracker)
+            historico["energy_e2"].append(kwh_e2)
+            historico["co2_e2"].append(g_eco2ai)
+            historico["energy_fo"].append(kwh_fo)
+            historico["co2_fo"].append(g_formula)
             historico["best_params"].append(best_params)
 
             # Imprimir traza por cada ejecución N
             print(f"  [RUN {r+1}/{N_RUNS}] -> Tiempo Búsqueda: {tiempo_ejecucion:.4f}s | Prec. Train: {train_acc:.4f} | Prec. Test: {test_acc:.4f}")
-            print(f"             Energía: {energy_kwh:.6f} kWh | CO2 -> CodeCarbon: {g_codecarbon:.6f}g | CarbonTracker: {g_carbontracker:.6f}g | ImpactTracker: {g_impacttracker:.6f}g")
+            print(f"             CodeCarbon: {g_codecarbon:.6f}g ({kwh_cc:.6f} kWh) | Eco2AI: {g_eco2ai:.6f}g ({kwh_e2:.6f} kWh) | Fórmula: {g_formula:.6f}g ({kwh_fo:.6f} kWh)")
             print(f"             Mejores Parámetros: {best_params}")
 
             gc.collect()
@@ -230,10 +313,10 @@ def ejecutar_optimizacion_digits():
         print(f"  • Precisión Entrenamiento Media: {np.mean(historico['train_acc']):.4f}")
         print(f"  • Precisión Test Media:          {np.mean(historico['test_acc']):.4f} +/- {np.std(historico['test_acc']):.4f}")
         print(f"  • Tiempo Búsqueda Medio:        {np.mean(historico['time']):.4f} s")
-        print(f"  • Energía Consumida Media:      {np.mean(historico['energy_kwh']):.6f} kWh")
-        print(f"  • CO2 CodeCarbon Medio:         {np.mean(historico['co2_cc']):.6f} g")
-        print(f"  • CO2 CarbonTracker Medio:      {np.mean(historico['co2_ct']):.6f} g")
-        print(f"  • CO2 ImpactTracker Medio:      {np.mean(historico['co2_it']):.6f} g")
+        print(f"  • CO2 CodeCarbon Medio:         {np.mean(historico['co2_cc']):.6f} g   | Energía: {np.mean(historico['energy_cc']):.6f} kWh")
+        print(f"  • CO2 Eco2AI Medio:             {np.mean(historico['co2_e2']):.6f} g   | Energía: {np.mean(historico['energy_e2']):.6f} kWh")
+        print(f"  • CO2 Fórmula Medio:            {np.mean(historico['co2_fo']):.6f} g   | Energía: {np.mean(historico['energy_fo']):.6f} kWh")
+
 
 # --- EJECUCIÓN PRINCIPAL ---
 if __name__ == "__main__":
