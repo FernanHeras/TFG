@@ -33,7 +33,12 @@ from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from sklearn.preprocessing import MinMaxScaler
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.datasets import co2 as sm_co2
-from neuralprophet import NeuralProphet
+try:
+    from neuralprophet import NeuralProphet
+    NP_AVAILABLE = True
+except Exception as e:
+    NP_AVAILABLE = False
+    print(f"[AVISO] NeuralProphet no disponible (se omitirá ese modelo): {type(e).__name__}: {e}")
 
 # --- IMPORTACIÓN SEGURA DE AUDITORES ENERGÉTICOS ---
 # Herramientas compatibles con Windows sin GPU NVIDIA:
@@ -64,6 +69,15 @@ try:
 except Exception as e:
     FO_AVAILABLE = False
     print(f"[AVISO] Estimación por fórmula no disponible (falta psutil): {type(e).__name__}: {e}")
+
+# --- SILENCIAR AVISOS TRAS LAS IMPORTACIONES ---
+# Algunas librerías (p. ej. NeuralProphet) reconfiguran los avisos al importarse, así que se
+# vuelven a silenciar aquí, ya con todo importado.
+warnings.filterwarnings('ignore')
+logging.captureWarnings(False)                            # que los avisos no pasen a los logs
+logging.getLogger("py.warnings").setLevel(logging.CRITICAL)
+logging.getLogger("NP").setLevel(logging.ERROR)           # logs internos de NeuralProphet
+logging.getLogger("codecarbon").setLevel(logging.ERROR)   # incluye "Multiple instances of codecarbon..."
 
 # --- CONFIGURACIÓN GENERAL ---
 N_RUNS = 5      # 5 ejecuciones independientes por cada modelo
@@ -421,6 +435,8 @@ def ejecutar_optimizacion_mauna_loa():
     X_sub_val, y_sub_val = create_sequences(sub_val, seq_length)
 
     modelos_lista = ["ARIMA", "LSTM", "Transformer", "TFT", "NeuralProphet"]
+    if not NP_AVAILABLE:
+        modelos_lista.remove("NeuralProphet")
 
     for nombre_modelo in modelos_lista:
         id_exp = f"MaunaLoa_OPTUNA_{nombre_modelo}"
