@@ -3,13 +3,13 @@ import numpy as np
 import pandas as pd
 import os
 import gc
-import re
 import warnings
 import logging
 
 warnings.filterwarnings('ignore')
 logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(logging.ERROR)
 logging.getLogger("pytorch_lightning").setLevel(logging.ERROR)
+logging.getLogger("apscheduler").setLevel(logging.CRITICAL)  # ruido de Eco2AI
 
 # --- PARCHE PARA COMPATIBILIDAD NEURALPROPHET Y PANDAS 2.0+ ---
 if not hasattr(pd.Series, 'view'):
@@ -31,48 +31,122 @@ from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from sklearn.preprocessing import MinMaxScaler
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.datasets import sunspots as sm_sunspots
-from neuralprophet import NeuralProphet
+try:
+    from neuralprophet import NeuralProphet
+    NP_AVAILABLE = True
+except Exception as e:
+    NP_AVAILABLE = False
+    print(f"[AVISO] NeuralProphet no disponible (se omitirá ese modelo): {type(e).__name__}: {e}")
 
 # --- IMPORTACIÓN SEGURA DE AUDITORES ENERGÉTICOS ---
+# Herramientas compatibles con Windows sin GPU NVIDIA:
+#   1) CodeCarbon    pip install codecarbon
+#   2) Eco2AI        pip install eco2ai
+#   3) Fórmula       (Green Algorithms adaptada, usa psutil, que ya instala CodeCarbon)
 try:
     from codecarbon import EmissionsTracker
     CC_AVAILABLE = True
-except Exception:
+except Exception as e:
     CC_AVAILABLE = False
+    print(f"[AVISO] CodeCarbon no disponible: {type(e).__name__}: {e}")
+
+USAR_ECO2AI = True   # ponlo en False si Eco2AI da problemas en tu entorno
 
 try:
-    from carbontracker.tracker import CarbonTracker
-    CT_AVAILABLE = True
-except Exception:
-    CT_AVAILABLE = False
+    if not USAR_ECO2AI:
+        raise RuntimeError("desactivado manualmente (USAR_ECO2AI = False)")
+    import eco2ai
+    E2_AVAILABLE = True
+except Exception as e:
+    E2_AVAILABLE = False
+    print(f"[AVISO] Eco2AI no disponible: {type(e).__name__}: {e}")
 
 try:
-    from experiment_impact_tracker.compute_tracker import ImpactTracker
-    from experiment_impact_tracker.data_interface import DataInterface
-    IT_AVAILABLE = True
-except Exception:
-    IT_AVAILABLE = False
+    import psutil
+    FO_AVAILABLE = True
+except Exception as e:
+    FO_AVAILABLE = False
+    print(f"[AVISO] Estimación por fórmula no disponible (falta psutil): {type(e).__name__}: {e}")
+
+# --- SILENCIAR AVISOS TRAS LAS IMPORTACIONES ---
+# Algunas librerías (p. ej. NeuralProphet) reconfiguran los avisos al importarse, así que se
+# vuelven a silenciar aquí, ya con todo importado.
+warnings.filterwarnings('ignore')
+logging.captureWarnings(False)                            # que los avisos no pasen a los logs
+logging.getLogger("py.warnings").setLevel(logging.CRITICAL)
+logging.getLogger("NP").setLevel(logging.ERROR)           # logs internos de NeuralProphet
+logging.getLogger("codecarbon").setLevel(logging.ERROR)   # incluye "Multiple instances of codecarbon..."
 
 # --- CONFIGURACIÓN GENERAL ---
 N_RUNS = 5  # <--- 5 EJECUCIONES INDEPENDIENTES POR CADA MODELO
 EMISSIONS_DIR = "./emissions_logs"
 os.makedirs(EMISSIONS_DIR, exist_ok=True)
 
+# --- PARÁMETROS DE LA ESTIMACIÓN POR FÓRMULA ---
+# potencia (W) = TDP_CPU_W * uso_medio_CPU + RAM_usada_GB * W_POR_GB_RAM
+# energía (kWh) = potencia * tiempo * PUE / 1000 / 3600
+TDP_CPU_W = 15.0           # Intel Core i5-8350U (TDP 15 W); cámbialo si usas otra CPU
+W_POR_GB_RAM = 0.3725      # valor de referencia de Green Algorithms
+PUE = 1.0                  # 1.0 para un PC personal; ~1.5-1.7 si fuera un centro de datos
+FACTOR_CO2_G_KWH = 150.0   # g CO2 / kWh, ajústalo al mix eléctrico y año de referencia
+
+
 # --- FUNCIONES AUXILIARES ---
-def extraer_co2_carbontracker(log_dir):
-    """Extrae las emisiones en gramos desde el fichero de log de CarbonTracker"""
-    log_file = os.path.join(log_dir, "carbontracker_output.txt")
-    if not os.path.exists(log_file):
-        return 0.0
+def _aviso(tracker, fase, e):
+    """Muestra el error real en vez de tragárselo en silencio"""
+    print(f"  [AVISO] {tracker} falló en {fase}: {type(e).__name__}: {e}")
+
+
+# CodeCarbon
+def energia_codecarbon_kwh(tracker):
+    datos = getattr(tracker, "final_emissions_data", None)
+    if datos is not None and hasattr(datos, "energy_consumed"):
+        return float(datos.energy_consumed)
+    return float(getattr(tracker, "final_energy_consumed", 0.0) or 0.0)
+
+
+# Eco2AI
+def extraer_co2_eco2ai(csv_path):
+    """Devuelve (gramos CO2, kWh) de la última fila del CSV de Eco2AI"""
+    if not os.path.exists(csv_path):
+        print(f"  [AVISO] Eco2AI: no se generó {csv_path}")
+        return 0.0, 0.0
     try:
-        with open(log_file, "r") as f:
-            content = f.read()
-        matches = re.findall(r"([\d\.]+)\s*g", content)
-        if matches:
-            return float(matches[-1])
-    except Exception:
-        pass
-    return 0.0
+        d = pd.read_csv(csv_path)
+        ultima = d.iloc[-1]
+        co2_g = float(ultima["CO2_emissions(kg)"]) * 1000.0
+        kwh = float(ultima["power_consumption(kWh)"])
+        return co2_g, kwh
+    except Exception as e:
+        _aviso("Eco2AI", "lectura del CSV", e)
+        return 0.0, 0.0
+
+
+# Estimación por fórmula
+class EstimadorFormula:
+    """Estima energía y CO2 con TDP x uso real de CPU + RAM, sin hardware especial"""
+    def __init__(self):
+        self.proc = psutil.Process()
+        self.n_logicos = psutil.cpu_count(logical=True) or 1
+
+    def _cpu_segundos(self):
+        t = self.proc.cpu_times()
+        return (t.user + t.system
+                + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0))
+
+    def start(self):
+        self.t0 = time.perf_counter()
+        self.c0 = self._cpu_segundos()
+
+    def stop(self):
+        dt = max(time.perf_counter() - self.t0, 1e-9)
+        uso = (self._cpu_segundos() - self.c0) / (dt * self.n_logicos)
+        uso = min(max(uso, 0.0), 1.0)   # fracción media de la CPU usada por este proceso
+        ram_gb = self.proc.memory_info().rss / 1e9
+        potencia_w = TDP_CPU_W * uso + ram_gb * W_POR_GB_RAM
+        kwh = potencia_w * dt * PUE / 1000.0 / 3600.0
+        return kwh, kwh * FACTOR_CO2_G_KWH
+
 
 def load_sunspots_data():
     """Carga datos reales de Sunspots desde statsmodels"""
@@ -135,7 +209,9 @@ def ejecutar_experimento_sunspots():
     print("\n" + "="*80)
     print(" EVALUACIÓN DE MODELOS BASE EN DATASET SUNSPOTS (5 EJECUCIONES POR MODELO)")
     print("="*80)
-    
+    print(f"Auditores disponibles -> CodeCarbon: {CC_AVAILABLE} | Eco2AI: {E2_AVAILABLE} | Fórmula: {FO_AVAILABLE}")
+    print(f"Fórmula: TDP={TDP_CPU_W} W | PUE={PUE} | Factor={FACTOR_CO2_G_KWH} g/kWh")
+
     df = load_sunspots_data()
     split_idx = int(len(df) * 0.8)
     train_data = df.iloc[:split_idx].copy()
@@ -151,16 +227,20 @@ def ejecutar_experimento_sunspots():
     y_test_orig = scaler.inverse_transform(y_test_seq.reshape(-1, 1)).flatten()
 
     modelos_lista = ["ARIMA", "LSTM", "Transformer", "TFT", "NeuralProphet"]
+    if not NP_AVAILABLE:
+        modelos_lista.remove("NeuralProphet")
 
     for nombre_modelo in modelos_lista:
         id_exp = f"Sunspots_{nombre_modelo}"
         print("\n" + "-"*80)
-        print(f" MODELO ({modelos_lista.index(nombre_modelo)+1}/5): {nombre_modelo} - Iniciando {N_RUNS} ejecuciones...")
+        print(f" MODELO ({modelos_lista.index(nombre_modelo)+1}/{len(modelos_lista)}): {nombre_modelo} - Iniciando {N_RUNS} ejecuciones...")
         print("-" * 80)
 
         historico = {
-            "rmse": [], "mae": [], "mape": [], "r2": [],
-            "time": [], "energy_kwh": [], "co2_cc": [], "co2_ct": [], "co2_it": []
+            "rmse": [], "mae": [], "mape": [], "r2": [], "time": [],
+            "energy_cc": [], "co2_cc": [],
+            "energy_e2": [], "co2_e2": [],
+            "energy_fo": [], "co2_fo": [],
         }
 
         # BUCLE INTERNO: 5 ejecuciones completas por CADA modelo
@@ -169,27 +249,43 @@ def ejecutar_experimento_sunspots():
             os.makedirs(run_dir, exist_ok=True)
 
             # 1. Arrancar los 3 trackers de forma independiente
+            # Orden: Eco2AI -> CodeCarbon -> Fórmula. Se paran en orden inverso, de modo que el
+            # arranque y la parada (lentos, varios segundos) de Eco2AI quedan FUERA de las
+            # ventanas de medición de los otros dos trackers.
+            tracker_e2 = None
+            e2_csv = os.path.join(run_dir, "eco2ai.csv")
+            if E2_AVAILABLE:
+                try:
+                    tracker_e2 = eco2ai.Tracker(
+                        project_name=id_exp,
+                        experiment_description=f"run_{r}",
+                        file_name=e2_csv,
+                        measure_period=1,        # por defecto 10 s; los runs son cortos
+                        alpha_2_code="ES",       # factor de emisión de España
+                        ignore_warnings=True,
+                    )
+                    tracker_e2.start()
+                except Exception as e:
+                    _aviso("Eco2AI", "arranque", e)
+                    tracker_e2 = None
+
             tracker_cc = None
             if CC_AVAILABLE:
                 try:
                     tracker_cc = EmissionsTracker(project_name=id_exp, output_dir=run_dir, log_level='error')
                     tracker_cc.start()
-                except Exception: tracker_cc = None
+                except Exception as e:
+                    _aviso("CodeCarbon", "arranque", e)
+                    tracker_cc = None
 
-            tracker_ct = None
-            if CT_AVAILABLE:
+            tracker_fo = None
+            if FO_AVAILABLE:
                 try:
-                    tracker_ct = CarbonTracker(epochs=1, log_dir=run_dir, verbose=False)
-                    tracker_ct.start()
-                    tracker_ct.epoch_start()
-                except Exception: tracker_ct = None
-
-            tracker_it = None
-            if IT_AVAILABLE:
-                try:
-                    tracker_it = ImpactTracker(run_dir)
-                    tracker_it.start()
-                except Exception: tracker_it = None
+                    tracker_fo = EstimadorFormula()
+                    tracker_fo.start()
+                except Exception as e:
+                    _aviso("Fórmula", "arranque", e)
+                    tracker_fo = None
 
             # 2. Re-instanciación y Entrenamiento por cada Run
             start_time = time.perf_counter()
@@ -297,34 +393,32 @@ def ejecutar_experimento_sunspots():
             end_time = time.perf_counter()
             tiempo_ejecucion = end_time - start_time
 
-            # 3. Detener Trackers
-            cc_raw = 0.0
-            energy_kwh = 0.0
+            # 3. Detener Trackers y extraer energía (kWh) y CO2 (g)
+            kwh_fo, g_formula = 0.0, 0.0
+            if tracker_fo:
+                try:
+                    kwh_fo, g_formula = tracker_fo.stop()
+                except Exception as e:
+                    _aviso("Fórmula", "parada", e)
+
+            cc_raw, kwh_cc = 0.0, 0.0
             if tracker_cc:
                 try:
                     cc_raw = tracker_cc.stop()
-                    energy_kwh = getattr(tracker_cc, 'final_energy_consumed', 0.0)
-                except Exception: pass
-
-            if tracker_ct:
-                try:
-                    tracker_ct.epoch_end()
-                    tracker_ct.stop()
-                except Exception: pass
-
-            if tracker_it:
-                try: tracker_it.stop()
-                except Exception: pass
-
-            # 4. Extracción de Métricas de CO2 (g)
+                    kwh_cc = energia_codecarbon_kwh(tracker_cc)
+                except Exception as e:
+                    _aviso("CodeCarbon", "parada", e)
             g_codecarbon = (cc_raw * 1000.0) if cc_raw else 0.0
-            g_carbontracker = extraer_co2_carbontracker(run_dir)
-            g_impacttracker = 0.0
-            if IT_AVAILABLE:
-                try: g_impacttracker = DataInterface([run_dir]).get_total_carbon_wasted()
-                except Exception: pass
 
-            # 5. Cálculo de Métricas de Rendimiento
+            g_eco2ai, kwh_e2 = 0.0, 0.0
+            if tracker_e2:
+                try:
+                    tracker_e2.stop()
+                    g_eco2ai, kwh_e2 = extraer_co2_eco2ai(e2_csv)
+                except Exception as e:
+                    _aviso("Eco2AI", "parada", e)
+
+            # 4. Cálculo de Métricas de Rendimiento
             rmse, mae, mape, r2 = calculate_metrics(y_true, preds)
 
             historico["rmse"].append(rmse)
@@ -332,14 +426,16 @@ def ejecutar_experimento_sunspots():
             historico["mape"].append(mape)
             historico["r2"].append(r2)
             historico["time"].append(tiempo_ejecucion)
-            historico["energy_kwh"].append(energy_kwh if energy_kwh else 0.0)
+            historico["energy_cc"].append(kwh_cc)
             historico["co2_cc"].append(g_codecarbon)
-            historico["co2_ct"].append(g_carbontracker)
-            historico["co2_it"].append(g_impacttracker)
+            historico["energy_e2"].append(kwh_e2)
+            historico["co2_e2"].append(g_eco2ai)
+            historico["energy_fo"].append(kwh_fo)
+            historico["co2_fo"].append(g_formula)
 
             # Imprimir traza por cada ejecución N individual
             print(f"  [{nombre_modelo} | RUN {r+1}/{N_RUNS}] -> Tiempo: {tiempo_ejecucion:.4f}s | RMSE: {rmse:.4f} | MAE: {mae:.4f} | MAPE: {mape:.2f}% | R2: {r2:.4f}")
-            print(f"             Energía: {energy_kwh:.6f} kWh | CO2 -> CodeCarbon: {g_codecarbon:.6f}g | CarbonTracker: {g_carbontracker:.6f}g | ImpactTracker: {g_impacttracker:.6f}g")
+            print(f"             CodeCarbon: {g_codecarbon:.6f}g ({kwh_cc:.6f} kWh) | Eco2AI: {g_eco2ai:.6f}g ({kwh_e2:.6f} kWh) | Fórmula: {g_formula:.6f}g ({kwh_fo:.6f} kWh)")
 
             gc.collect()
 
@@ -350,10 +446,9 @@ def ejecutar_experimento_sunspots():
         print(f"  • MAPE Medio (%):         {np.mean(historico['mape']):.2f}% +/- {np.std(historico['mape']):.2f}%")
         print(f"  • R2 Medio:               {np.mean(historico['r2']):.4f} +/- {np.std(historico['r2']):.4f}")
         print(f"  • Tiempo Ejecución Medio: {np.mean(historico['time']):.4f} s")
-        print(f"  • Energía Consumida Media:{np.mean(historico['energy_kwh']):.6f} kWh")
-        print(f"  • CO2 CodeCarbon Medio:   {np.mean(historico['co2_cc']):.6f} g")
-        print(f"  • CO2 CarbonTracker Medio:{np.mean(historico['co2_ct']):.6f} g")
-        print(f"  • CO2 ImpactTracker Medio:{np.mean(historico['co2_it']):.6f} g")
+        print(f"  • CO2 CodeCarbon Medio:   {np.mean(historico['co2_cc']):.6f} g   | Energía: {np.mean(historico['energy_cc']):.6f} kWh")
+        print(f"  • CO2 Eco2AI Medio:       {np.mean(historico['co2_e2']):.6f} g   | Energía: {np.mean(historico['energy_e2']):.6f} kWh")
+        print(f"  • CO2 Fórmula Medio:      {np.mean(historico['co2_fo']):.6f} g   | Energía: {np.mean(historico['energy_fo']):.6f} kWh")
 
 # --- EJECUCIÓN PRINCIPAL ---
 if __name__ == "__main__":
