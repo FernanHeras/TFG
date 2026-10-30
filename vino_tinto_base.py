@@ -1,160 +1,298 @@
 import time
-import pandas as pd
 import os
-from sklearn.model_selection import train_test_split, GridSearchCV
-from sklearn.preprocessing import StandardScaler
-from sklearn.tree import DecisionTreeClassifier
-from sklearn.metrics import accuracy_score
+import gc
+import warnings
+import logging
+import numpy as np
+import pandas as pd
 
-# 1. Inicializar CodeCarbon (si está disponible)
+# --- SILENCIAMIENTO DE ADVERTENCIAS Y LOGS ---
+warnings.filterwarnings('ignore')
+logging.getLogger("apscheduler").setLevel(logging.CRITICAL)  # ruido de Eco2AI
+
+# --- IMPORTACIONES DE SKLEARN ---
+from sklearn.base import clone
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.neural_network import MLPClassifier
+
+# --- IMPORTACIÓN SEGURA DE AUDITORES ENERGÉTICOS ---
+# Herramientas compatibles con Windows sin GPU NVIDIA:
+#   1) CodeCarbon    pip install codecarbon
+#   2) Eco2AI        pip install eco2ai "setuptools<81"   (requiere pandas<3)
+#   3) Fórmula       (Green Algorithms adaptada, usa psutil, que ya instala CodeCarbon)
 try:
     from codecarbon import EmissionsTracker
-    CODECARBON_AVAILABLE = True
-except ImportError:
-    CODECARBON_AVAILABLE = False
-    print("Aviso: CodeCarbon no está disponible.")
+    CC_AVAILABLE = True
+except Exception as e:
+    CC_AVAILABLE = False
+    print(f"[AVISO] CodeCarbon no disponible: {type(e).__name__}: {e}")
 
-# 2. Cargar el dataset de Vino Tinto
-ruta_local = "./winequality-red.csv"
-print(f"Cargando dataset de Vino Tinto desde: {ruta_local}...\n")
-df = pd.read_csv(ruta_local, sep=";")
+USAR_ECO2AI = True   # ponlo en False si Eco2AI da problemas en tu entorno
 
-# 3. Preprocesamiento (Metodología de Rafael)
-y = (df["quality"] >= 7).astype(int)
-X = df.drop(columns=["quality"])
+try:
+    if not USAR_ECO2AI:
+        raise RuntimeError("desactivado manualmente (USAR_ECO2AI = False)")
+    import eco2ai
+    E2_AVAILABLE = True
+except Exception as e:
+    E2_AVAILABLE = False
+    print(f"[AVISO] Eco2AI no disponible: {type(e).__name__}: {e}")
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, random_state=42, stratify=y
-)
+try:
+    import psutil
+    FO_AVAILABLE = True
+except Exception as e:
+    FO_AVAILABLE = False
+    print(f"[AVISO] Estimación por fórmula no disponible (falta psutil): {type(e).__name__}: {e}")
 
-scaler = StandardScaler()
-X_train_scaled = scaler.fit_transform(X_train)
-X_test_scaled = scaler.transform(X_test)
+# --- CONFIGURACIÓN GENERAL ---
+N_RUNS = 5  # 5 ejecuciones independientes por modelo
+RUTA_DATOS = r"C:\Users\UAH\Desktop\TFG-FERNANDO"
+RUTA_CSV = os.path.join(RUTA_DATOS, "winequality-red.csv")
+EMISSIONS_DIR = os.path.join(RUTA_DATOS, "emissions_logs_red")
+os.makedirs(EMISSIONS_DIR, exist_ok=True)
 
-emissions_dir = "./emissions_logs_red"
-os.makedirs(emissions_dir, exist_ok=True)
-
-# =====================================================================
-# FASE 1: MODELO BASE (Configuración original de Rafael)
-# =====================================================================
-print("="*60)
-print(" FASE 1: Árbol de Decisión (DT) - MODELO BASE (Vino Tinto)")
-print("="*60)
-
-# Hiperparámetros exactos de la memoria
-dt_base = DecisionTreeClassifier(
-    max_depth=5, 
-    criterion='entropy', 
-    min_samples_split=10, 
-    random_state=42
-)
-
-tracker_base = None
-if CODECARBON_AVAILABLE:
-    tracker_base = EmissionsTracker(
-        project_name="DT_Base_Red",
-        output_dir=emissions_dir,
-        log_level='error'
-    )
-    tracker_base.start()
-
-start_time_base = time.perf_counter()
-dt_base.fit(X_train_scaled, y_train)
-end_time_base = time.perf_counter()
-
-# Detener tracker base
-emissions_kg_base = 0
-energy_kwh_base = 0
-if tracker_base is not None:
-    emisiones_raw = tracker_base.stop()
-    emissions_kg_base = emisiones_raw if emisiones_raw else 0
-    energy_kwh_base = getattr(tracker_base, 'final_energy_consumed', 0)
-
-# Evaluar base
-train_acc_base = accuracy_score(y_train, dt_base.predict(X_train_scaled))
-test_acc_base = accuracy_score(y_test, dt_base.predict(X_test_scaled))
-time_base = end_time_base - start_time_base
-
-print(f"Precisión en Entrenamiento: {train_acc_base:.4f}")
-print(f"Precisión en Test:          {test_acc_base:.4f}")
-print(f"Tiempo de ejecución:        {time_base:.4f} s")
-if CODECARBON_AVAILABLE:
-    print(f"Energía consumida:          {energy_kwh_base:.6f} kWh")
-    print(f"Emisiones de CO2:           {emissions_kg_base * 1000:.6f} g\n")
+# --- PARÁMETROS DE LA ESTIMACIÓN POR FÓRMULA ---
+# potencia (W) = TDP_CPU_W * uso_medio_CPU + RAM_usada_GB * W_POR_GB_RAM
+# energía (kWh) = potencia * tiempo * PUE / 1000 / 3600
+TDP_CPU_W = 15.0           # Intel Core i5-8350U (TDP 15 W); cámbialo si usas otra CPU
+W_POR_GB_RAM = 0.3725      # valor de referencia de Green Algorithms
+PUE = 1.0                  # 1.0 para un PC personal; ~1.5-1.7 si fuera un centro de datos
+FACTOR_CO2_G_KWH = 150.0   # g CO2 / kWh, ajústalo al mix eléctrico y año de referencia
 
 
 # =====================================================================
-# FASE 2: MODELO OPTIMIZADO (GridSearchCV)
+# AUDITORES ENERGÉTICOS
 # =====================================================================
-print("="*60)
-print(" FASE 2: Árbol de Decisión (DT) - MODELO OPTIMIZADO (Vino Tinto)")
-print("="*60)
+def _aviso(tracker, fase, e):
+    """Muestra el error real en vez de tragárselo en silencio"""
+    print(f"  [AVISO] {tracker} falló en {fase}: {type(e).__name__}: {e}")
 
-dt_opt = DecisionTreeClassifier(random_state=42)
-param_grid = {
-    'max_depth': [5, 10, 15, None],
-    'criterion': ['gini', 'entropy'],
-    'min_samples_split': [2, 5, 10]
-}
 
-grid = GridSearchCV(
-    estimator=dt_opt, 
-    param_grid=param_grid, 
-    cv=5, 
-    scoring='accuracy', 
-    n_jobs=-1
-)
+def energia_codecarbon_kwh(tracker):
+    datos = getattr(tracker, "final_emissions_data", None)
+    if datos is not None and hasattr(datos, "energy_consumed"):
+        return float(datos.energy_consumed)
+    return float(getattr(tracker, "final_energy_consumed", 0.0) or 0.0)
 
-tracker_opt = None
-if CODECARBON_AVAILABLE:
-    tracker_opt = EmissionsTracker(
-        project_name="DT_Opt_Red",
-        output_dir=emissions_dir,
-        log_level='error'
-    )
-    tracker_opt.start()
 
-start_time_opt = time.perf_counter()
-grid.fit(X_train_scaled, y_train)
-end_time_opt = time.perf_counter()
+def extraer_co2_eco2ai(csv_path):
+    """Devuelve (gramos CO2, kWh) de la última fila del CSV de Eco2AI"""
+    if not os.path.exists(csv_path):
+        print(f"  [AVISO] Eco2AI: no se generó {csv_path}")
+        return 0.0, 0.0
+    try:
+        d = pd.read_csv(csv_path)
+        ultima = d.iloc[-1]
+        co2_g = float(ultima["CO2_emissions(kg)"]) * 1000.0
+        kwh = float(ultima["power_consumption(kWh)"])
+        return co2_g, kwh
+    except Exception as e:
+        _aviso("Eco2AI", "lectura del CSV", e)
+        return 0.0, 0.0
 
-# Detener tracker opt
-emissions_kg_opt = 0
-energy_kwh_opt = 0
-if tracker_opt is not None:
-    emisiones_raw = tracker_opt.stop()
-    emissions_kg_opt = emisiones_raw if emisiones_raw else 0
-    energy_kwh_opt = getattr(tracker_opt, 'final_energy_consumed', 0)
 
-# Evaluar opt
-best_dt = grid.best_estimator_
-train_acc_opt = accuracy_score(y_train, best_dt.predict(X_train_scaled))
-test_acc_opt = accuracy_score(y_test, best_dt.predict(X_test_scaled))
-time_opt = end_time_opt - start_time_opt
+class EstimadorFormula:
+    """Estima energía y CO2 con TDP x uso real de CPU + RAM, sin hardware especial"""
+    def __init__(self):
+        self.proc = psutil.Process()
+        self.n_logicos = psutil.cpu_count(logical=True) or 1
 
-print(f"Mejores hiperparámetros:    {grid.best_params_}")
-print(f"Precisión en Entrenamiento: {train_acc_opt:.4f}")
-print(f"Precisión en Test:          {test_acc_opt:.4f}")
-print(f"Tiempo de ejecución:        {time_opt:.4f} s")
-if CODECARBON_AVAILABLE:
-    print(f"Energía consumida:          {energy_kwh_opt:.6f} kWh")
-    print(f"Emisiones de CO2:           {emissions_kg_opt * 1000:.6f} g\n")
+    def _cpu_segundos(self):
+        t = self.proc.cpu_times()
+        return (t.user + t.system
+                + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0))
+
+    def start(self):
+        self.t0 = time.perf_counter()
+        self.c0 = self._cpu_segundos()
+
+    def stop(self):
+        dt = max(time.perf_counter() - self.t0, 1e-9)
+        uso = (self._cpu_segundos() - self.c0) / (dt * self.n_logicos)
+        uso = min(max(uso, 0.0), 1.0)   # fracción media de la CPU usada por este proceso
+        ram_gb = self.proc.memory_info().rss / 1e9
+        potencia_w = TDP_CPU_W * uso + ram_gb * W_POR_GB_RAM
+        kwh = potencia_w * dt * PUE / 1000.0 / 3600.0
+        return kwh, kwh * FACTOR_CO2_G_KWH
+
+
+def iniciar_trackers(id_exp, run_dir, r):
+    """Arranca los trackers. Orden: Eco2AI -> CodeCarbon -> Fórmula.
+    Se paran en orden inverso, de modo que el arranque y la parada (lentos, varios
+    segundos) de Eco2AI quedan FUERA de las ventanas de medición de los otros dos."""
+    t = {"cc": None, "e2": None, "fo": None, "e2_csv": os.path.join(run_dir, "eco2ai.csv")}
+
+    if E2_AVAILABLE:
+        try:
+            t["e2"] = eco2ai.Tracker(
+                project_name=id_exp,
+                experiment_description=f"run_{r}",
+                file_name=t["e2_csv"],
+                measure_period=1,        # por defecto 10 s; los runs son cortos
+                alpha_2_code="ES",       # factor de emisión de España
+                ignore_warnings=True,
+            )
+            t["e2"].start()
+        except Exception as e:
+            _aviso("Eco2AI", "arranque", e)
+            t["e2"] = None
+
+    if CC_AVAILABLE:
+        try:
+            t["cc"] = EmissionsTracker(project_name=id_exp, output_dir=run_dir, log_level='error')
+            t["cc"].start()
+        except Exception as e:
+            _aviso("CodeCarbon", "arranque", e)
+            t["cc"] = None
+
+    if FO_AVAILABLE:
+        try:
+            t["fo"] = EstimadorFormula()
+            t["fo"].start()
+        except Exception as e:
+            _aviso("Fórmula", "arranque", e)
+            t["fo"] = None
+
+    return t
+
+
+def detener_trackers(t):
+    """Para los trackers (orden inverso al de arranque) y devuelve energía (kWh) y CO2 (g)"""
+    res = {"kwh_cc": 0.0, "g_cc": 0.0, "kwh_e2": 0.0, "g_e2": 0.0, "kwh_fo": 0.0, "g_fo": 0.0}
+
+    if t["fo"]:
+        try:
+            res["kwh_fo"], res["g_fo"] = t["fo"].stop()
+        except Exception as e:
+            _aviso("Fórmula", "parada", e)
+
+    if t["cc"]:
+        try:
+            cc_raw = t["cc"].stop()
+            res["g_cc"] = (cc_raw * 1000.0) if cc_raw else 0.0
+            res["kwh_cc"] = energia_codecarbon_kwh(t["cc"])
+        except Exception as e:
+            _aviso("CodeCarbon", "parada", e)
+
+    if t["e2"]:
+        try:
+            t["e2"].stop()
+            res["g_e2"], res["kwh_e2"] = extraer_co2_eco2ai(t["e2_csv"])
+        except Exception as e:
+            _aviso("Eco2AI", "parada", e)
+
+    return res
 
 
 # =====================================================================
-# CONCLUSIÓN COMPARATIVA
+# MODELOS BASE DE CLASIFICACIÓN (VINO TINTO)
 # =====================================================================
-print("="*60)
-print(" RESUMEN COMPARATIVO (DT - Vino Tinto)")
-print("="*60)
-mejora_acc_train = (train_acc_opt - train_acc_base) * 100
-mejora_acc_test = (test_acc_opt - test_acc_base) * 100
-aumento_tiempo = time_opt / time_base if time_base > 0 else 0
+def obtener_modelos_clasificacion_base():
+    """Configuración estándar de modelos base del TFG"""
+    return {
+        "Decision Tree": DecisionTreeClassifier(max_depth=5, criterion='entropy', min_samples_split=10, random_state=42),
+        "Random Forest": RandomForestClassifier(n_estimators=50, max_depth=10, n_jobs=-1, random_state=42),
+        "SVM": SVC(kernel='rbf', C=1.0, gamma='scale', random_state=42),
+        "MLP": MLPClassifier(hidden_layer_sizes=(200,), solver='adam', max_iter=300, random_state=42, early_stopping=True, validation_fraction=0.1)
+    }
 
-print(f"Mejora en precisión (Entrenamiento): {mejora_acc_train:+.2f}%")
-print(f"Mejora en precisión (Test):          {mejora_acc_test:+.2f}%")
-print(f"El modelo optimizado tardó {aumento_tiempo:.1f} veces más que el modelo base.")
 
-if CODECARBON_AVAILABLE and emissions_kg_base > 0:
-    aumento_emisiones = emissions_kg_opt / emissions_kg_base
-    print(f"El modelo optimizado contaminó {aumento_emisiones:.1f} veces más que el modelo base.")
+def load_wine_dataset():
+    """Carga el dataset de Vino Tinto desde la carpeta del TFG (metodología de Rafael)"""
+    if not os.path.exists(RUTA_CSV):
+        raise FileNotFoundError(
+            f"No se encuentra el dataset en:\n  {RUTA_CSV}\n"
+            f"Copia 'winequality-red.csv' a {RUTA_DATOS} o ajusta RUTA_DATOS al principio del script."
+        )
+    print(f"Cargando dataset de Vino Tinto desde: {RUTA_CSV}...")
+    df = pd.read_csv(RUTA_CSV, sep=";")
+    y = (df["quality"] >= 7).astype(int).values
+    X = df.drop(columns=["quality"]).values
+    return X, y
+
+
+def evaluar_clasificacion_base(X, y, dataset_name):
+    print("\n" + "="*80)
+    print(" EVALUACIÓN DE MODELOS BASE EN DATASET VINO TINTO (WINE QUALITY)")
+    print("="*80)
+    print(f"Auditores disponibles -> CodeCarbon: {CC_AVAILABLE} | Eco2AI: {E2_AVAILABLE} | Fórmula: {FO_AVAILABLE}")
+    print(f"Fórmula: TDP={TDP_CPU_W} W | PUE={PUE} | Factor={FACTOR_CO2_G_KWH} g/kWh")
+
+    print(f"Dataset cargado correctamente: {X.shape[0]} observaciones, {X.shape[1]} características.")
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+    scaler = StandardScaler()
+    X_train_s = scaler.fit_transform(X_train)
+    X_test_s = scaler.transform(X_test)
+
+    print(f"Muestras Entrenamiento: {X_train_s.shape[0]} | Muestras Test: {X_test_s.shape[0]} | Características: {X_train_s.shape[1]}")
+
+    dict_modelos = obtener_modelos_clasificacion_base()
+
+    for nombre_modelo, modelo_base in dict_modelos.items():
+        id_exp = f"{dataset_name}_{nombre_modelo.replace(' ', '_')}"
+        print("\n" + "-"*80)
+        print(f" MODELO ({list(dict_modelos.keys()).index(nombre_modelo)+1}/{len(dict_modelos)}): {nombre_modelo} - Dataset {dataset_name}")
+        print("-" * 80)
+
+        historico = {k: [] for k in [
+            "train_acc", "test_acc", "time",
+            "energy_cc", "co2_cc", "energy_e2", "co2_e2", "energy_fo", "co2_fo"
+        ]}
+
+        for r in range(N_RUNS):
+            run_dir = f"{EMISSIONS_DIR}/{id_exp}_run_{r}"
+            os.makedirs(run_dir, exist_ok=True)
+            modelo = clone(modelo_base)
+
+            # 1. Arrancar Trackers
+            trackers = iniciar_trackers(id_exp, run_dir, r)
+
+            # 2. Entrenamiento
+            start_time = time.perf_counter()
+            modelo.fit(X_train_s, y_train)
+            end_time = time.perf_counter()
+            tiempo_ejecucion = end_time - start_time
+
+            # 3. Detener Trackers
+            res = detener_trackers(trackers)
+
+            # 4. Evaluación
+            train_acc = accuracy_score(y_train, modelo.predict(X_train_s))
+            test_acc = accuracy_score(y_test, modelo.predict(X_test_s))
+
+            historico["train_acc"].append(train_acc)
+            historico["test_acc"].append(test_acc)
+            historico["time"].append(tiempo_ejecucion)
+            historico["energy_cc"].append(res["kwh_cc"])
+            historico["co2_cc"].append(res["g_cc"])
+            historico["energy_e2"].append(res["kwh_e2"])
+            historico["co2_e2"].append(res["g_e2"])
+            historico["energy_fo"].append(res["kwh_fo"])
+            historico["co2_fo"].append(res["g_fo"])
+
+            print(f"  [RUN {r+1}/{N_RUNS}] -> Tiempo: {tiempo_ejecucion:.4f}s | Train Acc: {train_acc:.4f} | Test Acc: {test_acc:.4f}")
+            print(f"             CodeCarbon: {res['g_cc']:.6f}g ({res['kwh_cc']:.6f} kWh) | "
+                  f"Eco2AI: {res['g_e2']:.6f}g ({res['kwh_e2']:.6f} kWh) | "
+                  f"Fórmula: {res['g_fo']:.6f}g ({res['kwh_fo']:.6f} kWh)")
+
+            gc.collect()
+
+        print(f"\n>>>> PROMEDIOS FINALES MODELO BASE: {nombre_modelo} (Dataset {dataset_name}) <<<<")
+        print(f"  • Precisión Entrenamiento: {np.mean(historico['train_acc']):.4f}")
+        print(f"  • Precisión Test:          {np.mean(historico['test_acc']):.4f} +/- {np.std(historico['test_acc']):.4f}")
+        print(f"  • Tiempo Ejecución Medio:  {np.mean(historico['time']):.4f} s")
+        print(f"  • CO2 CodeCarbon Medio:    {np.mean(historico['co2_cc']):.6f} g   | Energía: {np.mean(historico['energy_cc']):.6f} kWh")
+        print(f"  • CO2 Eco2AI Medio:        {np.mean(historico['co2_e2']):.6f} g   | Energía: {np.mean(historico['energy_e2']):.6f} kWh")
+        print(f"  • CO2 Fórmula Medio:       {np.mean(historico['co2_fo']):.6f} g   | Energía: {np.mean(historico['energy_fo']):.6f} kWh")
+
+
+# --- EJECUCIÓN PRINCIPAL ---
+if __name__ == "__main__":
+    X, y = load_wine_dataset()
+    evaluar_clasificacion_base(X, y, "RedWine")
