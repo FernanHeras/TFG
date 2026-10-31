@@ -1,197 +1,269 @@
+import time
 import os
 import gc
-import re
-import time
 import warnings
+import logging
 import numpy as np
 import pandas as pd
 
+# --- SILENCIAMIENTO DE ADVERTENCIAS Y LOGS ---
 warnings.filterwarnings('ignore')
+logging.getLogger("apscheduler").setLevel(logging.CRITICAL)  # ruido de Eco2AI
 
+# --- IMPORTACIONES DE SKLEARN ---
+from sklearn.base import clone
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
-from sklearn.impute import SimpleImputer
+from sklearn.metrics import accuracy_score
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.svm import SVC
 from sklearn.neural_network import MLPClassifier
-from sklearn.metrics import accuracy_score
 
-# --- IMPORTACIÓN SEGURA DE LOS 3 AUDITORES ENERGÉTICOS ---
+# --- IMPORTACIÓN SEGURA DE AUDITORES ENERGÉTICOS ---
+# Herramientas compatibles con Windows sin GPU NVIDIA:
+#   1) CodeCarbon    pip install codecarbon
+#   2) Eco2AI        pip install eco2ai "setuptools<81"   (requiere pandas<3)
+#   3) Fórmula       (Green Algorithms adaptada, usa psutil, que ya instala CodeCarbon)
 try:
     from codecarbon import EmissionsTracker
     CC_AVAILABLE = True
-except Exception: CC_AVAILABLE = False
+except Exception as e:
+    CC_AVAILABLE = False
+    print(f"[AVISO] CodeCarbon no disponible: {type(e).__name__}: {e}")
+
+USAR_ECO2AI = True   # ponlo en False si Eco2AI da problemas en tu entorno
 
 try:
-    from carbontracker.tracker import CarbonTracker
-    CT_AVAILABLE = True
-except Exception: CT_AVAILABLE = False
+    if not USAR_ECO2AI:
+        raise RuntimeError("desactivado manualmente (USAR_ECO2AI = False)")
+    import eco2ai
+    E2_AVAILABLE = True
+except Exception as e:
+    E2_AVAILABLE = False
+    print(f"[AVISO] Eco2AI no disponible: {type(e).__name__}: {e}")
 
 try:
-    from experiment_impact_tracker.compute_tracker import ImpactTracker
-    from experiment_impact_tracker.data_interface import DataInterface
-    IT_AVAILABLE = True
-except Exception: IT_AVAILABLE = False
+    import psutil
+    FO_AVAILABLE = True
+except Exception as e:
+    FO_AVAILABLE = False
+    print(f"[AVISO] Estimación por fórmula no disponible (falta psutil): {type(e).__name__}: {e}")
 
-# --- CONFIGURACIÓN DE RUTAS Y EJECUCIÓN ---
-MIMIC_DIR = r"C:\Users\Admin\Desktop\TFG\MIMIC-IV\mimiciv\physionet.org\files\mimiciv\2.2"
-HOSP_DIR = os.path.join(MIMIC_DIR, "hosp")
-ICU_DIR = os.path.join(MIMIC_DIR, "icu")
-
-N_RUNS = 2          # 15 ejecuciones independientes
-CHUNK_SIZE = 200000  # Lectura por lotes para evitar saturación de RAM
-EMISSIONS_DIR = "./emissions_logs_clasificacion"
+# --- CONFIGURACIÓN GENERAL ---
+N_RUNS = 2  # ejecuciones independientes por modelo (tu valor original)
+RUTA_DATOS = r"C:\Users\UAH\Desktop\TFG-FERNANDO"
+DATA_DIR = RUTA_DATOS   # carpeta con fashion-mnist_train.csv / fashion-mnist_test.csv
+MAX_SAMPLES = 5000      # Submuestreo para asegurar ejecuciones rápidas en CPU local
+EMISSIONS_DIR = os.path.join(RUTA_DATOS, "emissions_logs_fashion_class")
 os.makedirs(EMISSIONS_DIR, exist_ok=True)
 
-def free_mem():
-    gc.collect()
+# --- PARÁMETROS DE LA ESTIMACIÓN POR FÓRMULA ---
+# potencia (W) = TDP_CPU_W * uso_medio_CPU + RAM_usada_GB * W_POR_GB_RAM
+# energía (kWh) = potencia * tiempo * PUE / 1000 / 3600
+TDP_CPU_W = 15.0           # Intel Core i5-8350U (TDP 15 W); cámbialo si usas otra CPU
+W_POR_GB_RAM = 0.3725      # valor de referencia de Green Algorithms
+PUE = 1.0                  # 1.0 para un PC personal; ~1.5-1.7 si fuera un centro de datos
+FACTOR_CO2_G_KWH = 150.0   # g CO2 / kWh, ajústalo al mix eléctrico y año de referencia
 
-def extraer_co2_carbontracker(log_dir):
-    log_file = os.path.join(log_dir, "carbontracker_output.txt")
-    if not os.path.exists(log_file): return 0.0
+
+# =====================================================================
+# AUDITORES ENERGÉTICOS
+# =====================================================================
+def _aviso(tracker, fase, e):
+    """Muestra el error real en vez de tragárselo en silencio"""
+    print(f"  [AVISO] {tracker} falló en {fase}: {type(e).__name__}: {e}")
+
+
+def energia_codecarbon_kwh(tracker):
+    datos = getattr(tracker, "final_emissions_data", None)
+    if datos is not None and hasattr(datos, "energy_consumed"):
+        return float(datos.energy_consumed)
+    return float(getattr(tracker, "final_energy_consumed", 0.0) or 0.0)
+
+
+def extraer_co2_eco2ai(csv_path):
+    """Devuelve (gramos CO2, kWh) de la última fila del CSV de Eco2AI"""
+    if not os.path.exists(csv_path):
+        print(f"  [AVISO] Eco2AI: no se generó {csv_path}")
+        return 0.0, 0.0
     try:
-        with open(log_file, "r") as f: content = f.read()
-        matches = re.findall(r"([\d\.]+)\s*g", content)
-        if matches: return float(matches[-1])
-    except Exception: pass
-    return 0.0
+        d = pd.read_csv(csv_path)
+        ultima = d.iloc[-1]
+        co2_g = float(ultima["CO2_emissions(kg)"]) * 1000.0
+        kwh = float(ultima["power_consumption(kWh)"])
+        return co2_g, kwh
+    except Exception as e:
+        _aviso("Eco2AI", "lectura del CSV", e)
+        return 0.0, 0.0
+
+
+class EstimadorFormula:
+    """Estima energía y CO2 con TDP x uso real de CPU + RAM, sin hardware especial"""
+    def __init__(self):
+        self.proc = psutil.Process()
+        self.n_logicos = psutil.cpu_count(logical=True) or 1
+
+    def _cpu_segundos(self):
+        t = self.proc.cpu_times()
+        return (t.user + t.system
+                + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0))
+
+    def start(self):
+        self.t0 = time.perf_counter()
+        self.c0 = self._cpu_segundos()
+
+    def stop(self):
+        dt = max(time.perf_counter() - self.t0, 1e-9)
+        uso = (self._cpu_segundos() - self.c0) / (dt * self.n_logicos)
+        uso = min(max(uso, 0.0), 1.0)   # fracción media de la CPU usada por este proceso
+        ram_gb = self.proc.memory_info().rss / 1e9
+        potencia_w = TDP_CPU_W * uso + ram_gb * W_POR_GB_RAM
+        kwh = potencia_w * dt * PUE / 1000.0 / 3600.0
+        return kwh, kwh * FACTOR_CO2_G_KWH
+
+
+def iniciar_trackers(id_exp, run_dir, r):
+    """Arranca los trackers. Orden: Eco2AI -> CodeCarbon -> Fórmula.
+    Se paran en orden inverso, de modo que el arranque y la parada (lentos, varios
+    segundos) de Eco2AI quedan FUERA de las ventanas de medición de los otros dos."""
+    t = {"cc": None, "e2": None, "fo": None, "e2_csv": os.path.join(run_dir, "eco2ai.csv")}
+
+    if E2_AVAILABLE:
+        try:
+            t["e2"] = eco2ai.Tracker(
+                project_name=id_exp,
+                experiment_description=f"run_{r}",
+                file_name=t["e2_csv"],
+                measure_period=1,        # por defecto 10 s; los runs son cortos
+                alpha_2_code="ES",       # factor de emisión de España
+                ignore_warnings=True,
+            )
+            t["e2"].start()
+        except Exception as e:
+            _aviso("Eco2AI", "arranque", e)
+            t["e2"] = None
+
+    if CC_AVAILABLE:
+        try:
+            t["cc"] = EmissionsTracker(project_name=id_exp, output_dir=run_dir, log_level='error')
+            t["cc"].start()
+        except Exception as e:
+            _aviso("CodeCarbon", "arranque", e)
+            t["cc"] = None
+
+    if FO_AVAILABLE:
+        try:
+            t["fo"] = EstimadorFormula()
+            t["fo"].start()
+        except Exception as e:
+            _aviso("Fórmula", "arranque", e)
+            t["fo"] = None
+
+    return t
+
+
+def detener_trackers(t):
+    """Para los trackers (orden inverso al de arranque) y devuelve energía (kWh) y CO2 (g)"""
+    res = {"kwh_cc": 0.0, "g_cc": 0.0, "kwh_e2": 0.0, "g_e2": 0.0, "kwh_fo": 0.0, "g_fo": 0.0}
+
+    if t["fo"]:
+        try:
+            res["kwh_fo"], res["g_fo"] = t["fo"].stop()
+        except Exception as e:
+            _aviso("Fórmula", "parada", e)
+
+    if t["cc"]:
+        try:
+            cc_raw = t["cc"].stop()
+            res["g_cc"] = (cc_raw * 1000.0) if cc_raw else 0.0
+            res["kwh_cc"] = energia_codecarbon_kwh(t["cc"])
+        except Exception as e:
+            _aviso("CodeCarbon", "parada", e)
+
+    if t["e2"]:
+        try:
+            t["e2"].stop()
+            res["g_e2"], res["kwh_e2"] = extraer_co2_eco2ai(t["e2_csv"])
+        except Exception as e:
+            _aviso("Eco2AI", "parada", e)
+
+    return res
+
 
 # =====================================================================
-# PIPELINE DE EXTRACCIÓN, DOCUMENTACIÓN DE TAMAÑOS Y LIMPIEZA
+# CARGA, DOCUMENTACIÓN DE TAMAÑOS Y PREPROCESAMIENTO DE DATOS
 # =====================================================================
-def extract_and_clean_classification_mimic():
+def load_and_preprocess_fashion_classification():
     print("\n" + "="*80)
-    print(" PIPELINE DE CARGA Y LIMPIEZA: CLASIFICACIÓN CIE-10 (MIMIC-IV v2.2)")
+    print(" PIPELINE DE CARGA Y LIMPIEZA: CLASIFICACIÓN FASHION-MNIST")
     print("="*80)
 
-    diag_file = os.path.join(HOSP_DIR, "diagnoses_icd.csv")
-    adm_file = os.path.join(HOSP_DIR, "admissions.csv")
-    chart_file = os.path.join(ICU_DIR, "chartevents.csv")
+    train_path = os.path.join(DATA_DIR, "fashion-mnist_train.csv")
+    test_path = os.path.join(DATA_DIR, "fashion-mnist_test.csv")
 
-    if not os.path.exists(diag_file):
-        print(f"⚠️ No se encontró {diag_file}. Generando dataset sintético de prueba...")
+    if not os.path.exists(train_path):
+        train_path = os.path.join(DATA_DIR, "fashion-mnist_train")
+        test_path = os.path.join(DATA_DIR, "fashion-mnist_test")
+
+    if not os.path.exists(train_path):
+        print(f"⚠️ No se encontró fashion-mnist_train(.csv) en {DATA_DIR}.")
+        print("⚠️ Generando dataset SINTÉTICO de prueba: los resultados NO son de Fashion-MNIST real.")
         np.random.seed(42)
-        n = 1500
-        X = np.random.normal(100, 15, (n, 4))
-        y = np.random.choice([0, 1], size=n)
+        X = np.random.uniform(0, 1, (MAX_SAMPLES, 784))
+        y = np.random.randint(0, 10, size=MAX_SAMPLES)
         return X, y
 
-    # PASO 1: Filtrado CIE-10 (Sepsis A41 / Insuficiencia Cardíaca I50)
-    print(f"\n[PASO 1] Escaneando por lotes diagnósticos en: {diag_file}")
-    sepsis_subjects, hf_subjects = set(), set()
-    total_diag_rows = 0
+    print(f"[PASO 1] Leyendo conjunto de datos desde: {train_path}")
+    df_train = pd.read_csv(train_path)
+    print(f"  • [DIMENSIÓN CRUDO TRAIN]: {df_train.shape[0]:,} filas × {df_train.shape[1]} columnas")
 
-    for chunk in pd.read_csv(diag_file, chunksize=CHUNK_SIZE, usecols=['subject_id', 'icd_code', 'icd_version']):
-        total_diag_rows += len(chunk)
-        c_sepsis = chunk[(chunk['icd_version'] == 10) & (chunk['icd_code'].str.startswith('A41', na=False))]
-        c_hf = chunk[(chunk['icd_version'] == 10) & (chunk['icd_code'].str.startswith('I50', na=False))]
-        sepsis_subjects.update(c_sepsis['subject_id'].unique())
-        hf_subjects.update(c_hf['subject_id'].unique())
+    # Submuestreo controlado si la máquina es local para optimizar tiempos de entrenamiento
+    if len(df_train) > MAX_SAMPLES:
+        df_train = df_train.sample(n=MAX_SAMPLES, random_state=42).reset_index(drop=True)
+        print(f"  • [DIMENSIÓN ACOTADA]: {df_train.shape[0]:,} muestras de imágenes (784 píxeles)")
 
-    print(f"  • [DIMENSIÓN CRUDO] Total de filas analizadas en diagnoses_icd.csv: {total_diag_rows:,} filas")
-    print(f"  • Pacientes con Sepsis (A41): {len(sepsis_subjects)} | Pacientes con Insuficiencia Cardíaca (I50): {len(hf_subjects)}")
-
-    target_map = {}
-    for s in sepsis_subjects: target_map[s] = 1
-    for s in hf_subjects:
-        if s not in target_map: target_map[s] = 0
-
-    target_df = pd.DataFrame(list(target_map.items()), columns=['subject_id', 'target'])
-    print(f"  • [DIMENSIÓN FILTRADO] Cohorte de pacientes objetivo: {target_df.shape[0]} filas × {target_df.shape[1]} columnas")
-
-    # PASO 2: Lectura de Admisiones y Deduplicación por Primer Ingreso
-    print(f"\n[PASO 2] Procesando admisiones y deduplicando en: {adm_file}")
-    df_adm = pd.read_csv(adm_file, usecols=['subject_id', 'hadm_id', 'admittime'])
-    print(f"  • [DIMENSIÓN CRUDO] Registros originales en admissions.csv: {df_adm.shape[0]:,} filas × {df_adm.shape[1]} columnas")
-
-    df_adm['admittime'] = pd.to_datetime(df_adm['admittime'])
-    df_adm = df_adm.sort_values(['subject_id', 'admittime'])
-    df_adm_first = df_adm.drop_duplicates(subset=['subject_id'], keep='first')
-    print(f"  • [DIMENSIÓN DEDUPLICADO] Muestras tras conservar únicamente el primer ingreso: {df_adm_first.shape[0]:,} filas × {df_adm_first.shape[1]} columnas")
-
-    cohort = pd.merge(target_df, df_adm_first, on='subject_id', how='inner')
-    print(f"  • [DIMENSIÓN COHORTE] Pacientes objetivo vinculados con primer ingreso: {cohort.shape[0]} filas × {cohort.shape[1]} columnas")
-
-    # PASO 3: Extracción por lotes de Constantes Vitales en UCI (primeras 24h)
-    print(f"\n[PASO 3] Escaneando constantes vitales en: {chart_file}")
-    vitals_itemids = [220045, 220210, 220277, 220050, 220179]
-    target_subjects_set = set(cohort['subject_id'])
-
-    vitals_records = []
-    total_chart_rows = 0
-
-    for chunk in pd.read_csv(chart_file, chunksize=CHUNK_SIZE, usecols=['subject_id', 'itemid', 'valuenum']):
-        total_chart_rows += len(chunk)
-        chunk_filtered = chunk[(chunk['subject_id'].isin(target_subjects_set)) & (chunk['itemid'].isin(vitals_itemids))].dropna()
-        if not chunk_filtered.empty:
-            vitals_records.append(chunk_filtered)
-
-    print(f"  • [DIMENSIÓN CRUDO] Total de eventos escaneados en chartevents.csv: {total_chart_rows:,} filas")
-    if vitals_records:
-        df_vitals = pd.concat(vitals_records, ignore_index=True)
-        print(f"  • [DIMENSIÓN EXTRAÍDO] Eventos de constantes vitales aislados: {df_vitals.shape[0]:,} filas × {df_vitals.shape[1]} columnas")
-    else:
-        df_vitals = pd.DataFrame(columns=['subject_id', 'itemid', 'valuenum'])
-
-    if not df_vitals.empty:
-        item_map = {220045: 'heart_rate', 220210: 'resp_rate', 220277: 'spo2', 220050: 'sys_bp', 220179: 'sys_bp'}
-        df_vitals['metric'] = df_vitals['itemid'].map(item_map)
-        df_pivot = df_vitals.groupby(['subject_id', 'metric'])['valuenum'].mean().unstack().reset_index()
-    else:
-        df_pivot = pd.DataFrame(columns=['subject_id', 'heart_rate', 'resp_rate', 'spo2', 'sys_bp'])
-
-    # PASO 4: Ensamblado y Limpieza de Incoherencias Físicas
-    dataset_final = pd.merge(cohort[['subject_id', 'target']], df_pivot, on='subject_id', how='left')
-    print(f"\n[PASO 4] Matriz ensamblada antes de filtros físicos: {dataset_final.shape[0]} filas × {dataset_final.shape[1]} columnas")
-
-    dataset_final['heart_rate'] = dataset_final['heart_rate'].where(dataset_final['heart_rate'].between(20, 250))
-    dataset_final['resp_rate'] = dataset_final['resp_rate'].where(dataset_final['resp_rate'].between(4, 60))
-    dataset_final['spo2'] = dataset_final['spo2'].where(dataset_final['spo2'].between(50, 100))
-    dataset_final['sys_bp'] = dataset_final['sys_bp'].where(dataset_final['sys_bp'].between(40, 280))
-
-    feature_cols = ['heart_rate', 'resp_rate', 'spo2', 'sys_bp']
-    X_raw = dataset_final[feature_cols].values
-    y = dataset_final['target'].values
-
-    imputer = SimpleImputer(strategy='median')
-    X = imputer.fit_transform(X_raw)
+    y = df_train.iloc[:, 0].values
+    X_raw = df_train.iloc[:, 1:].values / 255.0  # Normalización [0, 1] de píxeles
 
     print("\n" + "-"*70)
-    print(f" MATRIZ FINAL DE CLASIFICACIÓN LIMPIA (X): {X.shape[0]} muestras × {X.shape[1]} características")
-    print(f" DISTRIBUCIÓN DE CLASES (y): {np.bincount(y)} (0: Insuficiencia Cardíaca, 1: Sepsis)")
+    print(f" MATRIZ FINAL DE CLASIFICACIÓN LIMPIA (X): {X_raw.shape[0]} muestras × {X_raw.shape[1]} píxeles")
+    print(f" DISTRIBUCIÓN DE CLASES (10 Clases de Prendas): {np.bincount(y)}")
     print("-" * 70)
 
-    return X, y
+    return X_raw, y
 
 # =====================================================================
-# EJECUCIÓN EXPERIMENTAL (N=15 RUNS CON PRECISIÓN DE TRAIN Y TEST)
+# EJECUCIÓN EXPERIMENTAL (DT, RF, SVM, MLP CON PRECISIÓN TRAIN/TEST)
 # =====================================================================
-def ejecutar_clasificacion():
-    X, y = extract_and_clean_classification_mimic()
+def obtener_modelo(nombre, seed):
+    if nombre == 'DT':
+        return DecisionTreeClassifier(max_depth=5, min_samples_split=10, random_state=seed)
+    elif nombre == 'RF':
+        return RandomForestClassifier(n_estimators=50, max_depth=10, n_jobs=-1, random_state=seed)
+    elif nombre == 'SVM':
+        return SVC(C=1.0, kernel='rbf', gamma='scale', random_state=seed)
+    elif nombre == 'MLP':
+        return MLPClassifier(hidden_layer_sizes=(200,), max_iter=200, random_state=seed)
+
+
+def ejecutar_clasificacion_fashion():
+    X, y = load_and_preprocess_fashion_classification()
 
     print("\n" + "="*80)
-    print(f" INICIANDO EXPERIMENTO DE CLASIFICACIÓN (N={N_RUNS} EJECUCIONES DINÁMICAS)")
+    print(f" INICIANDO CLASIFICACIÓN FASHION-MNIST (N={N_RUNS} EJECUCIONES DINÁMICAS)")
     print("="*80)
-
-    def obtener_modelo(nombre, seed):
-        if nombre == 'DT':
-            return DecisionTreeClassifier(max_depth=5, min_samples_split=10, random_state=seed)
-        elif nombre == 'RF':
-            return RandomForestClassifier(n_estimators=50, max_depth=10, n_jobs=-1, random_state=seed)
-        elif nombre == 'SVM':
-            return SVC(C=1.0, kernel='rbf', gamma='scale', random_state=seed)
-        elif nombre == 'MLP':
-            return MLPClassifier(hidden_layer_sizes=(100,), max_iter=200, random_state=seed)
+    print(f"Auditores disponibles -> CodeCarbon: {CC_AVAILABLE} | Eco2AI: {E2_AVAILABLE} | Fórmula: {FO_AVAILABLE}")
+    print(f"Fórmula: TDP={TDP_CPU_W} W | PUE={PUE} | Factor={FACTOR_CO2_G_KWH} g/kWh")
 
     modelos_nombres = ['DT', 'RF', 'SVM', 'MLP']
 
     for nombre in modelos_nombres:
-        id_exp = f"MIMIC_Class_{nombre}"
-        historico = {
-            "train_acc": [], "test_acc": [], "time": [], "energy_kwh": [],
-            "co2_cc": [], "co2_ct": [], "co2_it": []
-        }
+        id_exp = f"Fashion_Class_{nombre}"
+        historico = {k: [] for k in [
+            "train_acc", "test_acc", "time",
+            "energy_cc", "co2_cc", "energy_e2", "co2_e2", "energy_fo", "co2_fo"
+        ]}
 
         print(f"\n---> Evaluando Modelo: {nombre}")
 
@@ -199,7 +271,6 @@ def ejecutar_clasificacion():
             run_dir = f"{EMISSIONS_DIR}/{id_exp}_run_{r}"
             os.makedirs(run_dir, exist_ok=True)
 
-            # Semilla dinámica por cada RUN para variabilidad estadística
             seed_actual = 42 + r
             X_train, X_test, y_train, y_test = train_test_split(
                 X, y, test_size=0.2, random_state=seed_actual, stratify=y
@@ -210,64 +281,44 @@ def ejecutar_clasificacion():
 
             m = obtener_modelo(nombre, seed_actual)
 
-            tracker_cc = EmissionsTracker(project_name=id_exp, output_dir=run_dir, log_level='error') if CC_AVAILABLE else None
-            if tracker_cc: tracker_cc.start()
+            # 1. Arrancar trackers
+            trackers = iniciar_trackers(id_exp, run_dir, r)
 
-            tracker_ct = CarbonTracker(epochs=1, log_dir=run_dir, verbose=False) if CT_AVAILABLE else None
-            if tracker_ct:
-                try: tracker_ct.start(); tracker_ct.epoch_start()
-                except Exception: tracker_ct = None
-
-            tracker_it = ImpactTracker(run_dir) if IT_AVAILABLE else None
-            if tracker_it:
-                try: tracker_it.start()
-                except Exception: tracker_it = None
-
+            # 2. Entrenamiento
             start = time.perf_counter()
             m.fit(X_tr_s, y_train)
             exec_time = time.perf_counter() - start
 
-            cc_raw, energy_kwh = 0.0, 0.0
-            if tracker_cc:
-                try:
-                    cc_raw = tracker_cc.stop()
-                    energy_kwh = getattr(tracker_cc, 'final_energy_consumed', 0.0)
-                except Exception: pass
+            # 3. Detener trackers
+            res = detener_trackers(trackers)
 
-            if tracker_ct:
-                try: tracker_ct.epoch_end(); tracker_ct.stop()
-                except Exception: pass
-
-            if tracker_it:
-                try: tracker_it.stop()
-                except Exception: pass
-
-            g_cc = (cc_raw * 1000.0) if cc_raw else 0.0
-            g_ct = extraer_co2_carbontracker(run_dir)
-            g_it = 0.0
-            if IT_AVAILABLE:
-                try: g_it = DataInterface([run_dir]).get_total_carbon_wasted()
-                except Exception: pass
-
-            # Métricas de precisión en entrenamiento y test
+            # 4. Evaluación
             tr_acc = accuracy_score(y_train, m.predict(X_tr_s))
             te_acc = accuracy_score(y_test, m.predict(X_te_s))
 
-            historico["train_acc"].append(tr_acc); historico["test_acc"].append(te_acc)
-            historico["time"].append(exec_time); historico["energy_kwh"].append(energy_kwh)
-            historico["co2_cc"].append(g_cc); historico["co2_ct"].append(g_ct); historico["co2_it"].append(g_it)
+            historico["train_acc"].append(tr_acc)
+            historico["test_acc"].append(te_acc)
+            historico["time"].append(exec_time)
+            historico["energy_cc"].append(res["kwh_cc"])
+            historico["co2_cc"].append(res["g_cc"])
+            historico["energy_e2"].append(res["kwh_e2"])
+            historico["co2_e2"].append(res["g_e2"])
+            historico["energy_fo"].append(res["kwh_fo"])
+            historico["co2_fo"].append(res["g_fo"])
 
-            print(f"  [{nombre} RUN {r+1:02d}/{N_RUNS}] Tiempo: {exec_time:.4f}s | Prec. Train: {tr_acc:.4f} | Prec. Test: {te_acc:.4f} | CO2 CodeCarbon: {g_cc:.6f}g | CarbonTracker: {g_ct:.6f}g | ImpactTracker: {g_it:.6f}g")
-            free_mem()
+            print(f"  [{nombre} RUN {r+1:02d}/{N_RUNS}] Tiempo: {exec_time:.4f}s | Prec. Train: {tr_acc:.4f} | Prec. Test: {te_acc:.4f}")
+            print(f"             CodeCarbon: {res['g_cc']:.6f}g ({res['kwh_cc']:.8f} kWh) | "
+                  f"Eco2AI: {res['g_e2']:.6f}g ({res['kwh_e2']:.8f} kWh) | "
+                  f"Fórmula: {res['g_fo']:.6f}g ({res['kwh_fo']:.8f} kWh)")
+            gc.collect()
 
         print(f"\n>>>> PROMEDIOS FINALES MODELO {nombre} (N={N_RUNS}) <<<<")
         print(f"  • Precisión Entrenamiento Media: {np.mean(historico['train_acc']):.4f} +/- {np.std(historico['train_acc']):.4f}")
         print(f"  • Precisión Test (Prueba) Media: {np.mean(historico['test_acc']):.4f} +/- {np.std(historico['test_acc']):.4f}")
         print(f"  • Tiempo Medio:                  {np.mean(historico['time']):.4f} s")
-        print(f"  • Energía Consumida:             {np.mean(historico['energy_kwh']):.8f} kWh")
-        print(f"  • CO2 CodeCarbon Medio:          {np.mean(historico['co2_cc']):.6f} g")
-        print(f"  • CO2 CarbonTracker Medio:       {np.mean(historico['co2_ct']):.6f} g")
-        print(f"  • CO2 ImpactTracker Medio:       {np.mean(historico['co2_it']):.6f} g")
+        print(f"  • CO2 CodeCarbon Medio:          {np.mean(historico['co2_cc']):.6f} g   | Energía: {np.mean(historico['energy_cc']):.8f} kWh")
+        print(f"  • CO2 Eco2AI Medio:              {np.mean(historico['co2_e2']):.6f} g   | Energía: {np.mean(historico['energy_e2']):.8f} kWh")
+        print(f"  • CO2 Fórmula Medio:             {np.mean(historico['co2_fo']):.6f} g   | Energía: {np.mean(historico['energy_fo']):.8f} kWh")
 
 if __name__ == "__main__":
-    ejecutar_clasificacion()
+    ejecutar_clasificacion_fashion()
