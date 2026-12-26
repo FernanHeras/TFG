@@ -1,9 +1,26 @@
+"""
+Serie sintética - MODELOS OPTIMIZADOS CON OPTUNA.
+
+Convertido el 22/11/2026 desde sunspots.ipynb, celda 1. El código de carga de datos, modelos,
+entrenamiento, búsqueda de Optuna y evaluación es EXACTAMENTE el del notebook.
+Solo cambia la instrumentación, para que sea igual en todo el TFG:
+  - medidores.py: CodeCarbon + Eco2AI (cada 10 s) + fórmula, mismo orden de
+    arranque y parada, NaN en vez de 0 si un medidor falla
+  - synthetic.ipynb no tenía celda optimizada: este script se ha construido desde
+    sunspots.ipynb (celda 1) cambiando solo el generador de datos, la longitud
+    de secuencia (30, como en el base del sintético) y la frecuencia diaria
+  - N_RUNS y N_TRIALS comunes (10 y 10)
+  - calentamiento descartado antes del primer run
+  - 8 decimales en pantalla y un CSV con las columnas de la hoja Resultados
+  - opción TFG_MODELOS para ejecutar solo algunos modelos
+
+Requiere en la misma carpeta: medidores.py
+"""
 import time
 import numpy as np
 import pandas as pd
 import os
 import gc
-import re
 import warnings
 import logging
 import optuna
@@ -12,6 +29,7 @@ warnings.filterwarnings('ignore')
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(logging.ERROR)
 logging.getLogger("pytorch_lightning").setLevel(logging.ERROR)
+logging.getLogger("apscheduler").setLevel(logging.CRITICAL)  # ruido de Eco2AI
 
 # --- PARCHE DEFINITIVO PARA COMPATIBILIDAD NEURALPROPHET Y PANDAS 2.0+ ---
 if not hasattr(pd.Series, 'view'):
@@ -32,52 +50,58 @@ from pytorch_forecasting.metrics import QuantileLoss
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from sklearn.preprocessing import MinMaxScaler
 from statsmodels.tsa.arima.model import ARIMA
-from neuralprophet import NeuralProphet
-
-# --- IMPORTACIÓN SEGURA DE AUDITORES ENERGÉTICOS ---
 try:
-    from codecarbon import EmissionsTracker
-    CC_AVAILABLE = True
-except Exception:
-    CC_AVAILABLE = False
+    from neuralprophet import NeuralProphet
+    NP_AVAILABLE = True
+except Exception as e:
+    NP_AVAILABLE = False
+    print(f"[AVISO] NeuralProphet no disponible (se omitirá ese modelo): {type(e).__name__}: {e}")
 
-try:
-    from carbontracker.tracker import CarbonTracker
-    CT_AVAILABLE = True
-except Exception:
-    CT_AVAILABLE = False
+# --- MEDIDORES COMUNES DEL TFG (medidores.py) ---
+import medidores as M
+CC_AVAILABLE, E2_AVAILABLE, FO_AVAILABLE = M.CC_AVAILABLE, M.E2_AVAILABLE, M.FO_AVAILABLE
 
-try:
-    from experiment_impact_tracker.compute_tracker import ImpactTracker
-    from experiment_impact_tracker.data_interface import DataInterface
-    IT_AVAILABLE = True
-except Exception:
-    IT_AVAILABLE = False
+# --- SILENCIAR AVISOS TRAS LAS IMPORTACIONES ---
+# Algunas librerías (p. ej. NeuralProphet) reconfiguran los avisos al importarse, así que se
+# vuelven a silenciar aquí, ya con todo importado.
+warnings.filterwarnings('ignore')
+logging.captureWarnings(False)                            # que los avisos no pasen a los logs
+logging.getLogger("py.warnings").setLevel(logging.CRITICAL)
+logging.getLogger("NP").setLevel(logging.ERROR)           # logs internos de NeuralProphet
+logging.getLogger("codecarbon").setLevel(logging.ERROR)   # incluye "Multiple instances of codecarbon..."
 
 # --- CONFIGURACIÓN GENERAL ---
-N_RUNS = 5      # 5 ejecuciones independientes por cada modelo
-N_TRIALS = 10   # Número de pruebas por estudio de Optuna
-EMISSIONS_DIR = "./emissions_logs"
+N_RUNS = M.N_RUNS     # común a todo el TFG (medidores.py)
+N_TRIALS = M.N_TRIALS   # común a todo el TFG (medidores.py)
+EMISSIONS_DIR = os.path.join(M.RUTA_DATOS, "emissions_logs")
 os.makedirs(EMISSIONS_DIR, exist_ok=True)
 
-# --- FUNCIONES AUXILIARES ---
-def extraer_co2_carbontracker(log_dir):
-    """Extrae las emisiones en gramos desde el fichero de log de CarbonTracker"""
-    log_file = os.path.join(log_dir, "carbontracker_output.txt")
-    if not os.path.exists(log_file):
-        return 0.0
-    try:
-        with open(log_file, "r") as f:
-            content = f.read()
-        matches = re.findall(r"([\d\.]+)\s*g", content)
-        if matches:
-            return float(matches[-1])
-    except Exception:
-        pass
-    return 0.0
+# --- PARÁMETROS DE LA ESTIMACIÓN POR FÓRMULA ---
+# potencia (W) = TDP_CPU_W * uso_medio_CPU + RAM_usada_GB * W_POR_GB_RAM
+# energía (kWh) = potencia * tiempo * PUE / 1000 / 3600
+TDP_CPU_W = M.TDP_CPU_W
+W_POR_GB_RAM = M.W_POR_GB_RAM
+PUE = M.PUE
+FACTOR_CO2_G_KWH = M.FACTOR_CO2_G_KWH
 
+
+# =====================================================================
+# MEDIDORES: ahora vienen de medidores.py (mismo orden de arranque y parada:
+# Eco2AI -> CodeCarbon -> Fórmula, y parada en orden inverso)
+# =====================================================================
+def iniciar_trackers(id_exp, run_dir, r):
+    return M.Medidores(id_exp, run_dir, r).iniciar()
+
+
+def detener_trackers(t):
+    """Devuelve el mismo diccionario que antes (kwh_cc, g_cc, kwh_e2, g_e2, kwh_fo, g_fo)
+    más 'tiempo'. Un medidor que falla da NaN, no 0."""
+    return t.detener()
+
+
+# --- FUNCIONES AUXILIARES ---
 def load_synthetic_data():
-    """Genera el conjunto de datos sintético diario (tendencia + estacionalidad + ruido)"""
+    """Genera el conjunto de datos sintético con tendencia, estacionalidad y ruido"""
     np.random.seed(42)
     n_points = 500
     time_idx = np.arange(n_points)
@@ -153,12 +177,12 @@ def objective_lstm(trial, X_tr, y_tr, X_val, y_val, scaler):
     hidden_size = trial.suggest_int('hidden_size', 16, 128, step=16)
     num_layers = trial.suggest_int('num_layers', 1, 3)
     lr = trial.suggest_float('lr', 1e-4, 1e-2, log=True)
-    
-    loader = DataLoader(TimeSeriesDataset(X_tr, y_tr), batch_size=32, shuffle=True)
+
+    loader = DataLoader(TimeSeriesDataset(X_tr, y_tr), batch_size=16, shuffle=True)
     model = LSTMModel(input_size=1, hidden_size=hidden_size, num_layers=num_layers, output_size=1)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.MSELoss()
-    
+
     model.train()
     for _ in range(30):
         for seqs, targets in loader:
@@ -166,7 +190,7 @@ def objective_lstm(trial, X_tr, y_tr, X_val, y_val, scaler):
             loss = criterion(model(seqs).squeeze(), targets)
             loss.backward()
             optimizer.step()
-            
+
     model.eval()
     with torch.no_grad():
         preds = scaler.inverse_transform(model(torch.FloatTensor(X_val)).numpy()).flatten()
@@ -178,12 +202,12 @@ def objective_transformer(trial, X_tr, y_tr, X_val, y_val, scaler):
     nhead = trial.suggest_categorical('nhead', [2, 4])
     num_layers = trial.suggest_int('num_layers', 1, 3)
     lr = trial.suggest_float('lr', 1e-4, 1e-2, log=True)
-    
-    loader = DataLoader(TimeSeriesDataset(X_tr, y_tr), batch_size=32, shuffle=True)
+
+    loader = DataLoader(TimeSeriesDataset(X_tr, y_tr), batch_size=16, shuffle=True)
     model = TransformerModel(input_size=1, d_model=d_model, nhead=nhead, num_layers=num_layers, output_size=1)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.MSELoss()
-    
+
     model.train()
     for _ in range(30):
         for seqs, targets in loader:
@@ -191,7 +215,7 @@ def objective_transformer(trial, X_tr, y_tr, X_val, y_val, scaler):
             loss = criterion(model(seqs).squeeze(), targets)
             loss.backward()
             optimizer.step()
-            
+
     model.eval()
     with torch.no_grad():
         preds = scaler.inverse_transform(model(torch.FloatTensor(X_val)).numpy()).flatten()
@@ -203,7 +227,7 @@ def objective_tft(trial, df_tr, df_val):
     attention_head_size = trial.suggest_int('attention_head_size', 1, 4)
     dropout = trial.suggest_float('dropout', 0.1, 0.3)
     lr = trial.suggest_float('lr', 1e-3, 1e-1, log=True)
-    
+
     try:
         max_encoder_length = 30
         training = TimeSeriesDataSet(
@@ -222,7 +246,7 @@ def objective_tft(trial, df_tr, df_val):
             add_encoder_length=True,
         )
         loader = training.to_dataloader(train=True, batch_size=16, num_workers=0)
-        
+
         tft = TemporalFusionTransformer.from_dataset(
             training,
             learning_rate=lr,
@@ -235,7 +259,7 @@ def objective_tft(trial, df_tr, df_val):
         )
         trainer = pl.Trainer(max_epochs=15, accelerator='cpu', enable_progress_bar=False, logger=False, enable_checkpointing=False, enable_model_summary=False)
         trainer.fit(tft, train_dataloaders=loader)
-        
+
         hist_len = training.max_encoder_length
         df_hist = df_tr.tail(hist_len).copy()
         df_combined = pd.concat([df_hist, df_val], ignore_index=True)
@@ -253,7 +277,7 @@ def objective_neuralprophet(trial, train_df, val_df):
     epochs = trial.suggest_int('epochs', 20, 80, step=20)
     lr = trial.suggest_float('lr', 1e-3, 1e-1, log=True)
     batch_size = trial.suggest_categorical('batch_size', [16, 32])
-    
+
     try:
         model = NeuralProphet(epochs=epochs, batch_size=batch_size, learning_rate=lr, daily_seasonality=False, weekly_seasonality=False, yearly_seasonality=False)
         model.fit(train_df[['ds', 'y']], freq='D', minimal=True)
@@ -264,17 +288,21 @@ def objective_neuralprophet(trial, train_df, val_df):
         return float('inf')
 
 # --- MOTOR DE OPTIMIZACIÓN Y EXPERIMENTACIÓN ---
-def ejecutar_optimizacion_synthetic():
+def ejecutar_optimizacion_sintetico():
     print("\n" + "="*80)
-    print(" OPTIMIZACIÓN DE HIPERPARÁMETROS CON OPTUNA (DATASET SYNTHETIC)")
+    print(" OPTIMIZACIÓN DE HIPERPARÁMETROS CON OPTUNA (DATASET SINTÉTICO)")
     print("="*80)
+    print(f"Auditores disponibles -> CodeCarbon: {CC_AVAILABLE} | Eco2AI: {E2_AVAILABLE} | Fórmula: {FO_AVAILABLE}")
+    print(f"Fórmula: TDP={TDP_CPU_W} W | PUE={PUE} | Factor={FACTOR_CO2_G_KWH} g/kWh")
+    M.resumen_configuracion()
+    reg = M.RegistroResultados(__file__, "Sintético", "Serie temporal", "Optimizado")
 
     df = load_synthetic_data()
     split_idx = int(len(df) * 0.8)
     train_data = df.iloc[:split_idx].copy().reset_index(drop=True)
     test_data = df.iloc[split_idx:].copy().reset_index(drop=True)
 
-    # Partición interna para validación en Optuna (80% sub-train, 20% sub-val)
+    # Sub-split de validación interna para Optuna
     val_split_idx = int(len(train_data) * 0.8)
     sub_train = train_data.iloc[:val_split_idx].copy().reset_index(drop=True)
     sub_val = train_data.iloc[val_split_idx:].copy().reset_index(drop=True)
@@ -282,11 +310,11 @@ def ejecutar_optimizacion_synthetic():
     scaler = MinMaxScaler(feature_range=(0, 1))
     train_data['y_scaled'] = scaler.fit_transform(train_data[['y']])
     test_data['y_scaled'] = scaler.transform(test_data[['y']])
-    
+
     sub_train['y_scaled'] = scaler.transform(sub_train[['y']])
     sub_val['y_scaled'] = scaler.transform(sub_val[['y']])
 
-    seq_length = 30
+    seq_length = 30  # igual que SEQ_LENGTH en el base del sintético
     X_train, y_train_seq = create_sequences(train_data, seq_length)
     X_test, y_test_seq = create_sequences(test_data, seq_length)
     y_test_orig = scaler.inverse_transform(y_test_seq.reshape(-1, 1)).flatten()
@@ -295,16 +323,24 @@ def ejecutar_optimizacion_synthetic():
     X_sub_val, y_sub_val = create_sequences(sub_val, seq_length)
 
     modelos_lista = ["ARIMA", "LSTM", "Transformer", "TFT", "NeuralProphet"]
+    if not NP_AVAILABLE:
+        modelos_lista.remove("NeuralProphet")
+    modelos_lista = M.filtrar_modelos(modelos_lista)
+
+    M.calentar()   # ejecución preliminar descartada
 
     for nombre_modelo in modelos_lista:
         id_exp = f"Synthetic_OPTUNA_{nombre_modelo}"
         print("\n" + "-"*80)
-        print(f" OPTIMIZANDO {nombre_modelo} CON OPTUNA ({N_TRIALS} TRIALS POR RUN) - DATASET SYNTHETIC")
+        print(f" OPTIMIZANDO {nombre_modelo} CON OPTUNA ({N_TRIALS} TRIALS POR RUN) - DATASET SINTÉTICO")
         print("-" * 80)
 
         historico = {
-            "rmse": [], "mae": [], "mape": [], "r2": [],
-            "time": [], "energy_kwh": [], "co2_cc": [], "co2_ct": [], "co2_it": [], "best_params": []
+            "rmse": [], "mae": [], "mape": [], "r2": [], "time": [],
+            "energy_cc": [], "co2_cc": [],
+            "energy_e2": [], "co2_e2": [],
+            "energy_fo": [], "co2_fo": [],
+            "best_params": []
         }
 
         for r in range(N_RUNS):
@@ -312,81 +348,44 @@ def ejecutar_optimizacion_synthetic():
             os.makedirs(run_dir, exist_ok=True)
 
             # 1. Arrancar Trackers
-            tracker_cc = None
-            if CC_AVAILABLE:
-                try:
-                    tracker_cc = EmissionsTracker(project_name=id_exp, output_dir=run_dir, log_level='error')
-                    tracker_cc.start()
-                except Exception: tracker_cc = None
-
-            tracker_ct = None
-            if CT_AVAILABLE:
-                try:
-                    tracker_ct = CarbonTracker(epochs=1, log_dir=run_dir, verbose=False)
-                    tracker_ct.start()
-                    tracker_ct.epoch_start()
-                except Exception: tracker_ct = None
-
-            tracker_it = None
-            if IT_AVAILABLE:
-                try:
-                    tracker_it = ImpactTracker(run_dir)
-                    tracker_it.start()
-                except Exception: tracker_it = None
+            trackers = iniciar_trackers(id_exp, run_dir, r)
 
             # 2. Búsqueda con Optuna
             start_time = time.perf_counter()
-            study = optuna.create_study(direction='minimize')
+            # Servidor (26/12/2026): si dura menos de medidores.MIN_VENTANA_OPT_S (30 s; 0 en el
+            # portátil, donde no cambia nada) se repite dentro de la ventana y se divide.
+            n_aj = 0
+            while True:
+                n_aj += 1
+                study = optuna.create_study(direction='minimize')
 
-            if nombre_modelo == "ARIMA":
-                study.optimize(lambda trial: objective_arima(trial, sub_train['y'].values, sub_val['y'].values), n_trials=N_TRIALS)
-            elif nombre_modelo == "LSTM":
-                study.optimize(lambda trial: objective_lstm(trial, X_sub_tr, y_sub_tr, X_sub_val, y_sub_val, scaler), n_trials=N_TRIALS)
-            elif nombre_modelo == "Transformer":
-                study.optimize(lambda trial: objective_transformer(trial, X_sub_tr, y_sub_tr, X_sub_val, y_sub_val, scaler), n_trials=N_TRIALS)
-            elif nombre_modelo == "TFT":
-                df_sub_tr = sub_train[['ds', 'y']].copy()
-                df_sub_val = sub_val[['ds', 'y']].copy()
-                df_sub_tr['time_idx'] = np.arange(len(df_sub_tr))
-                df_sub_val['time_idx'] = np.arange(len(df_sub_tr), len(df_sub_tr) + len(df_sub_val))
-                df_sub_tr['group'] = 'A'; df_sub_val['group'] = 'A'
-                study.optimize(lambda trial: objective_tft(trial, df_sub_tr, df_sub_val), n_trials=N_TRIALS)
-            elif nombre_modelo == "NeuralProphet":
-                study.optimize(lambda trial: objective_neuralprophet(trial, sub_train, sub_val), n_trials=N_TRIALS)
+                if nombre_modelo == "ARIMA":
+                    study.optimize(lambda trial: objective_arima(trial, sub_train['y'].values, sub_val['y'].values), n_trials=N_TRIALS)
+                elif nombre_modelo == "LSTM":
+                    study.optimize(lambda trial: objective_lstm(trial, X_sub_tr, y_sub_tr, X_sub_val, y_sub_val, scaler), n_trials=N_TRIALS)
+                elif nombre_modelo == "Transformer":
+                    study.optimize(lambda trial: objective_transformer(trial, X_sub_tr, y_sub_tr, X_sub_val, y_sub_val, scaler), n_trials=N_TRIALS)
+                elif nombre_modelo == "TFT":
+                    df_sub_tr = sub_train[['ds', 'y']].copy()
+                    df_sub_val = sub_val[['ds', 'y']].copy()
+                    df_sub_tr['time_idx'] = np.arange(len(df_sub_tr))
+                    df_sub_val['time_idx'] = np.arange(len(df_sub_tr), len(df_sub_tr) + len(df_sub_val))
+                    df_sub_tr['group'] = 'A'; df_sub_val['group'] = 'A'
+                    study.optimize(lambda trial: objective_tft(trial, df_sub_tr, df_sub_val), n_trials=N_TRIALS)
+                elif nombre_modelo == "NeuralProphet":
+                    study.optimize(lambda trial: objective_neuralprophet(trial, sub_train, sub_val), n_trials=N_TRIALS)
+                if not M.seguir_repitiendo(start_time, n_aj, M.MIN_VENTANA_OPT_S):
+                    break
 
             end_time = time.perf_counter()
-            tiempo_ejecucion = end_time - start_time
+            tiempo_ejecucion = (end_time - start_time) / n_aj
 
-            # 3. Detener Trackers
-            cc_raw = 0.0
-            energy_kwh = 0.0
-            if tracker_cc:
-                try:
-                    cc_raw = tracker_cc.stop()
-                    energy_kwh = getattr(tracker_cc, 'final_energy_consumed', 0.0)
-                except Exception: pass
+            # 3. Detener Trackers y extraer energía (kWh) y CO2 (g)
+            res = M.dividir(detener_trackers(trackers), n_aj)
 
-            if tracker_ct:
-                try:
-                    tracker_ct.epoch_end()
-                    tracker_ct.stop()
-                except Exception: pass
-
-            if tracker_it:
-                try: tracker_it.stop()
-                except Exception: pass
-
-            # 4. Extraer Métricas de CO2 (g)
-            g_codecarbon = (cc_raw * 1000.0) if cc_raw else 0.0
-            g_carbontracker = extraer_co2_carbontracker(run_dir)
-            g_impacttracker = 0.0
-            if IT_AVAILABLE:
-                try: g_impacttracker = DataInterface([run_dir]).get_total_carbon_wasted()
-                except Exception: pass
-
-            # 5. Re-entrenar y evaluar el modelo óptimo sobre el conjunto completo de test
+            # 4. Re-entrenar y evaluar el modelo óptimo sobre el conjunto completo de test
             best_params = study.best_params
-            
+
             if nombre_modelo == "ARIMA":
                 p, d, q = best_params.get('p', 1), best_params.get('d', 1), best_params.get('q', 1)
                 best_model = ARIMA(train_data['y'].values, order=(p, d, q)).fit()
@@ -397,12 +396,12 @@ def ejecutar_optimizacion_synthetic():
                 hidden_size = best_params.get('hidden_size', 50)
                 num_layers = best_params.get('num_layers', 2)
                 lr = best_params.get('lr', 0.001)
-                
-                train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=32, shuffle=True)
+
+                train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=16, shuffle=True)
                 best_model = LSTMModel(input_size=1, hidden_size=hidden_size, num_layers=num_layers, output_size=1)
                 optimizer = torch.optim.Adam(best_model.parameters(), lr=lr)
                 criterion = nn.MSELoss()
-                
+
                 best_model.train()
                 for _ in range(50):
                     for seqs, targets in train_loader:
@@ -420,12 +419,12 @@ def ejecutar_optimizacion_synthetic():
                 nhead = best_params.get('nhead', 4)
                 num_layers = best_params.get('num_layers', 2)
                 lr = best_params.get('lr', 0.001)
-                
-                train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=32, shuffle=True)
+
+                train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=16, shuffle=True)
                 best_model = TransformerModel(input_size=1, d_model=d_model, nhead=nhead, num_layers=num_layers, output_size=1)
                 optimizer = torch.optim.Adam(best_model.parameters(), lr=lr)
                 criterion = nn.MSELoss()
-                
+
                 best_model.train()
                 for _ in range(50):
                     for seqs, targets in train_loader:
@@ -490,8 +489,8 @@ def ejecutar_optimizacion_synthetic():
             elif nombre_modelo == "NeuralProphet":
                 epochs = best_params.get('epochs', 50)
                 lr = best_params.get('lr', 0.01)
-                batch_size = best_params.get('batch_size', 32)
-                
+                batch_size = best_params.get('batch_size', 16)
+
                 best_model = NeuralProphet(epochs=epochs, batch_size=batch_size, learning_rate=lr, daily_seasonality=False, weekly_seasonality=False, yearly_seasonality=False)
                 best_model.fit(train_data[['ds', 'y']], freq='D', minimal=True)
                 future = best_model.make_future_dataframe(train_data[['ds', 'y']], periods=len(test_data))
@@ -505,32 +504,35 @@ def ejecutar_optimizacion_synthetic():
             historico["mape"].append(mape)
             historico["r2"].append(r2)
             historico["time"].append(tiempo_ejecucion)
-            historico["energy_kwh"].append(energy_kwh if energy_kwh else 0.0)
-            historico["co2_cc"].append(g_codecarbon)
-            historico["co2_ct"].append(g_carbontracker)
-            historico["co2_it"].append(g_impacttracker)
+            historico["energy_cc"].append(res["kwh_cc"])
+            historico["co2_cc"].append(res["g_cc"])
+            historico["energy_e2"].append(res["kwh_e2"])
+            historico["co2_e2"].append(res["g_e2"])
+            historico["energy_fo"].append(res["kwh_fo"])
+            historico["co2_fo"].append(res["g_fo"])
             historico["best_params"].append(best_params)
 
             # Traza por cada ejecución N
             print(f"  [RUN {r+1}/{N_RUNS}] -> Tiempo Búsqueda: {tiempo_ejecucion:.4f}s | RMSE: {rmse:.4f} | MAE: {mae:.4f} | MAPE: {mape:.2f}% | R2: {r2:.4f}")
-            print(f"             Energía: {energy_kwh:.6f} kWh | CO2 -> CodeCarbon: {g_codecarbon:.6f}g | CarbonTracker: {g_carbontracker:.6f}g | ImpactTracker: {g_impacttracker:.6f}g")
+            reg.anotar(nombre_modelo, r + 1, res, notas=M.nota_repeticion(n_aj, "búsquedas"), rmse=rmse, mae=mae, mape=mape, r2=r2,
+                       hiperparametros=best_params)
+            print(M.linea_carbono(res))
             print(f"             Mejores Parámetros: {best_params}")
 
             gc.collect()
 
         # --- RESUMEN PROMEDIO DEL MODELO OPTIMIZADO ---
-        print(f"\n>>>> PROMEDIOS FINALES OPTUNA (N={N_RUNS} RUNS): {nombre_modelo} (Dataset Synthetic) <<<<")
+        print(f"\n>>>> PROMEDIOS FINALES OPTUNA (N={N_RUNS} RUNS): {nombre_modelo} (Dataset Sintético) <<<<")
         print(f"  • Mejores Hiperparámetros (Última Run): {historico['best_params'][-1]}")
         print(f"  • RMSE Medio:             {np.mean(historico['rmse']):.4f} +/- {np.std(historico['rmse']):.4f}")
         print(f"  • MAE Medio:              {np.mean(historico['mae']):.4f} +/- {np.std(historico['mae']):.4f}")
         print(f"  • MAPE Medio (%):         {np.mean(historico['mape']):.2f}% +/- {np.std(historico['mape']):.2f}%")
         print(f"  • R2 Medio:               {np.mean(historico['r2']):.4f} +/- {np.std(historico['r2']):.4f}")
         print(f"  • Tiempo Búsqueda Medio:  {np.mean(historico['time']):.4f} s")
-        print(f"  • Energía Consumida Media:{np.mean(historico['energy_kwh']):.6f} kWh")
-        print(f"  • CO2 CodeCarbon Medio:   {np.mean(historico['co2_cc']):.6f} g")
-        print(f"  • CO2 CarbonTracker Medio:{np.mean(historico['co2_ct']):.6f} g")
-        print(f"  • CO2 ImpactTracker Medio:{np.mean(historico['co2_it']):.6f} g")
+        print(f"  • CO2 CodeCarbon Medio:   {np.mean(historico['co2_cc']):.6f} g   | Energía: {np.mean(historico['energy_cc']):.6f} kWh")
+        print(f"  • CO2 Eco2AI Medio:       {np.mean(historico['co2_e2']):.6f} g   | Energía: {np.mean(historico['energy_e2']):.6f} kWh")
+        print(f"  • CO2 Fórmula Medio:      {np.mean(historico['co2_fo']):.6f} g   | Energía: {np.mean(historico['energy_fo']):.6f} kWh")
 
 # --- EJECUCIÓN PRINCIPAL ---
 if __name__ == "__main__":
-    ejecutar_optimizacion_synthetic()
+    ejecutar_optimizacion_sintetico()

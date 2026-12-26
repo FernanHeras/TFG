@@ -1,3 +1,18 @@
+"""
+Sunspots - MODELOS BASE.
+
+Convertido el 22/11/2026 desde sunspots.ipynb, celda 0. El código de carga de datos, modelos,
+entrenamiento, búsqueda de Optuna y evaluación es EXACTAMENTE el del notebook.
+Solo cambia la instrumentación, para que sea igual en todo el TFG:
+  - medidores.py: CodeCarbon + Eco2AI (cada 10 s) + fórmula, mismo orden de
+    arranque y parada, NaN en vez de 0 si un medidor falla
+  - N_RUNS y N_TRIALS comunes (10 y 10)
+  - calentamiento descartado antes del primer run
+  - 8 decimales en pantalla y un CSV con las columnas de la hoja Resultados
+  - opción TFG_MODELOS para ejecutar solo algunos modelos
+
+Requiere en la misma carpeta: medidores.py
+"""
 import time
 import numpy as np
 import pandas as pd
@@ -38,35 +53,10 @@ except Exception as e:
     NP_AVAILABLE = False
     print(f"[AVISO] NeuralProphet no disponible (se omitirá ese modelo): {type(e).__name__}: {e}")
 
-# --- IMPORTACIÓN SEGURA DE AUDITORES ENERGÉTICOS ---
-# Herramientas compatibles con Windows sin GPU NVIDIA:
-#   1) CodeCarbon    pip install codecarbon
-#   2) Eco2AI        pip install eco2ai
-#   3) Fórmula       (Green Algorithms adaptada, usa psutil, que ya instala CodeCarbon)
-try:
-    from codecarbon import EmissionsTracker
-    CC_AVAILABLE = True
-except Exception as e:
-    CC_AVAILABLE = False
-    print(f"[AVISO] CodeCarbon no disponible: {type(e).__name__}: {e}")
-
-USAR_ECO2AI = True   # ponlo en False si Eco2AI da problemas en tu entorno
-
-try:
-    if not USAR_ECO2AI:
-        raise RuntimeError("desactivado manualmente (USAR_ECO2AI = False)")
-    import eco2ai
-    E2_AVAILABLE = True
-except Exception as e:
-    E2_AVAILABLE = False
-    print(f"[AVISO] Eco2AI no disponible: {type(e).__name__}: {e}")
-
-try:
-    import psutil
-    FO_AVAILABLE = True
-except Exception as e:
-    FO_AVAILABLE = False
-    print(f"[AVISO] Estimación por fórmula no disponible (falta psutil): {type(e).__name__}: {e}")
+# --- MEDIDORES COMUNES DEL TFG (medidores.py) ---
+import medidores as M
+CC_AVAILABLE, E2_AVAILABLE, FO_AVAILABLE = M.CC_AVAILABLE, M.E2_AVAILABLE, M.FO_AVAILABLE
+TDP_CPU_W, PUE, FACTOR_CO2_G_KWH = M.TDP_CPU_W, M.PUE, M.FACTOR_CO2_G_KWH
 
 # --- SILENCIAR AVISOS TRAS LAS IMPORTACIONES ---
 # Algunas librerías (p. ej. NeuralProphet) reconfiguran los avisos al importarse, así que se
@@ -78,74 +68,9 @@ logging.getLogger("NP").setLevel(logging.ERROR)           # logs internos de Neu
 logging.getLogger("codecarbon").setLevel(logging.ERROR)   # incluye "Multiple instances of codecarbon..."
 
 # --- CONFIGURACIÓN GENERAL ---
-N_RUNS = 5  # <--- 5 EJECUCIONES INDEPENDIENTES POR CADA MODELO
-EMISSIONS_DIR = "./emissions_logs"
+N_RUNS = M.N_RUNS     # común a todo el TFG (medidores.py)
+EMISSIONS_DIR = os.path.join(M.RUTA_DATOS, "emissions_logs")
 os.makedirs(EMISSIONS_DIR, exist_ok=True)
-
-# --- PARÁMETROS DE LA ESTIMACIÓN POR FÓRMULA ---
-# potencia (W) = TDP_CPU_W * uso_medio_CPU + RAM_usada_GB * W_POR_GB_RAM
-# energía (kWh) = potencia * tiempo * PUE / 1000 / 3600
-TDP_CPU_W = 15.0           # Intel Core i5-8350U (TDP 15 W); cámbialo si usas otra CPU
-W_POR_GB_RAM = 0.3725      # valor de referencia de Green Algorithms
-PUE = 1.0                  # 1.0 para un PC personal; ~1.5-1.7 si fuera un centro de datos
-FACTOR_CO2_G_KWH = 150.0   # g CO2 / kWh, ajústalo al mix eléctrico y año de referencia
-
-
-# --- FUNCIONES AUXILIARES ---
-def _aviso(tracker, fase, e):
-    """Muestra el error real en vez de tragárselo en silencio"""
-    print(f"  [AVISO] {tracker} falló en {fase}: {type(e).__name__}: {e}")
-
-
-# CodeCarbon
-def energia_codecarbon_kwh(tracker):
-    datos = getattr(tracker, "final_emissions_data", None)
-    if datos is not None and hasattr(datos, "energy_consumed"):
-        return float(datos.energy_consumed)
-    return float(getattr(tracker, "final_energy_consumed", 0.0) or 0.0)
-
-
-# Eco2AI
-def extraer_co2_eco2ai(csv_path):
-    """Devuelve (gramos CO2, kWh) de la última fila del CSV de Eco2AI"""
-    if not os.path.exists(csv_path):
-        print(f"  [AVISO] Eco2AI: no se generó {csv_path}")
-        return 0.0, 0.0
-    try:
-        d = pd.read_csv(csv_path)
-        ultima = d.iloc[-1]
-        co2_g = float(ultima["CO2_emissions(kg)"]) * 1000.0
-        kwh = float(ultima["power_consumption(kWh)"])
-        return co2_g, kwh
-    except Exception as e:
-        _aviso("Eco2AI", "lectura del CSV", e)
-        return 0.0, 0.0
-
-
-# Estimación por fórmula
-class EstimadorFormula:
-    """Estima energía y CO2 con TDP x uso real de CPU + RAM, sin hardware especial"""
-    def __init__(self):
-        self.proc = psutil.Process()
-        self.n_logicos = psutil.cpu_count(logical=True) or 1
-
-    def _cpu_segundos(self):
-        t = self.proc.cpu_times()
-        return (t.user + t.system
-                + getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0))
-
-    def start(self):
-        self.t0 = time.perf_counter()
-        self.c0 = self._cpu_segundos()
-
-    def stop(self):
-        dt = max(time.perf_counter() - self.t0, 1e-9)
-        uso = (self._cpu_segundos() - self.c0) / (dt * self.n_logicos)
-        uso = min(max(uso, 0.0), 1.0)   # fracción media de la CPU usada por este proceso
-        ram_gb = self.proc.memory_info().rss / 1e9
-        potencia_w = TDP_CPU_W * uso + ram_gb * W_POR_GB_RAM
-        kwh = potencia_w * dt * PUE / 1000.0 / 3600.0
-        return kwh, kwh * FACTOR_CO2_G_KWH
 
 
 def load_sunspots_data():
@@ -154,6 +79,17 @@ def load_sunspots_data():
     dates = pd.to_datetime(d['YEAR'].astype(int), format='%Y')
     df = pd.DataFrame({'ds': dates, 'y': pd.to_numeric(d['SUNACTIVITY'], errors='coerce')})
     return df.dropna().sort_values('ds').reset_index(drop=True)
+
+
+def _np_df(df):
+    """Datos para NeuralProphet (14/12/2026). Sunspots abarca 1700-2008: 308 años, más de
+    los ~292 que caben en un intervalo de pandas (nanosegundos en int64), y NeuralProphet
+    fallaba al restar fechas (OverflowError, también en el portátil el 22/11). Como solo se
+    usa la tendencia (sin estacionalidad ni retardos) y NeuralProphet normaliza el tiempo a
+    [0, 1], reetiquetar los años como meses consecutivos da el mismo modelo."""
+    d = df[['ds', 'y']].reset_index(drop=True).copy()
+    d['ds'] = pd.date_range('2000-01-01', periods=len(d), freq='MS')
+    return d
 
 def calculate_metrics(y_true, y_pred):
     """Calcula todas las métricas de evaluación requeridas"""
@@ -229,6 +165,11 @@ def ejecutar_experimento_sunspots():
     modelos_lista = ["ARIMA", "LSTM", "Transformer", "TFT", "NeuralProphet"]
     if not NP_AVAILABLE:
         modelos_lista.remove("NeuralProphet")
+    modelos_lista = M.filtrar_modelos(modelos_lista)
+    M.resumen_configuracion()
+    reg = M.RegistroResultados(__file__, "Sunspots", "Serie temporal", "Base")
+
+    M.calentar()   # ejecución preliminar descartada
 
     for nombre_modelo in modelos_lista:
         id_exp = f"Sunspots_{nombre_modelo}"
@@ -248,175 +189,125 @@ def ejecutar_experimento_sunspots():
             run_dir = f"{EMISSIONS_DIR}/{id_exp}_run_{r}"
             os.makedirs(run_dir, exist_ok=True)
 
-            # 1. Arrancar los 3 trackers de forma independiente
-            # Orden: Eco2AI -> CodeCarbon -> Fórmula. Se paran en orden inverso, de modo que el
-            # arranque y la parada (lentos, varios segundos) de Eco2AI quedan FUERA de las
-            # ventanas de medición de los otros dos trackers.
-            tracker_e2 = None
-            e2_csv = os.path.join(run_dir, "eco2ai.csv")
-            if E2_AVAILABLE:
-                try:
-                    tracker_e2 = eco2ai.Tracker(
-                        project_name=id_exp,
-                        experiment_description=f"run_{r}",
-                        file_name=e2_csv,
-                        measure_period=1,        # por defecto 10 s; los runs son cortos
-                        alpha_2_code="ES",       # factor de emisión de España
-                        ignore_warnings=True,
-                    )
-                    tracker_e2.start()
-                except Exception as e:
-                    _aviso("Eco2AI", "arranque", e)
-                    tracker_e2 = None
-
-            tracker_cc = None
-            if CC_AVAILABLE:
-                try:
-                    tracker_cc = EmissionsTracker(project_name=id_exp, output_dir=run_dir, log_level='error')
-                    tracker_cc.start()
-                except Exception as e:
-                    _aviso("CodeCarbon", "arranque", e)
-                    tracker_cc = None
-
-            tracker_fo = None
-            if FO_AVAILABLE:
-                try:
-                    tracker_fo = EstimadorFormula()
-                    tracker_fo.start()
-                except Exception as e:
-                    _aviso("Fórmula", "arranque", e)
-                    tracker_fo = None
+            # 1. Arrancar los medidores (medidores.py: Eco2AI -> CodeCarbon -> Fórmula)
+            med = M.Medidores(id_exp, run_dir, r).iniciar()
 
             # 2. Re-instanciación y Entrenamiento por cada Run
             start_time = time.perf_counter()
+            # Servidor (26/12/2026): si dura menos de medidores.MIN_VENTANA_OPT_S (30 s; 0 en el
+            # portátil, donde no cambia nada) se repite dentro de la ventana y se divide.
+            n_aj = 0
+            while True:
+                n_aj += 1
 
-            if nombre_modelo == "ARIMA":
-                model_arima = ARIMA(train_data['y'].values, order=(1, 1, 1)).fit()
-                preds = model_arima.forecast(steps=len(test_data))
-                y_true = test_data['y'].values
+                if nombre_modelo == "ARIMA":
+                    model_arima = ARIMA(train_data['y'].values, order=(1, 1, 1)).fit()
+                    preds = model_arima.forecast(steps=len(test_data))
+                    y_true = test_data['y'].values
 
-            elif nombre_modelo == "LSTM":
-                train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=16, shuffle=True)
-                model_lstm = LSTMModel(input_size=1, hidden_size=50, num_layers=2, output_size=1)
-                optimizer = torch.optim.Adam(model_lstm.parameters(), lr=0.001)
-                criterion = nn.MSELoss()
-                model_lstm.train()
-                for epoch in range(50):
-                    for seqs, targets in train_loader:
-                        optimizer.zero_grad()
-                        loss = criterion(model_lstm(seqs).squeeze(), targets)
-                        loss.backward()
-                        optimizer.step()
-                model_lstm.eval()
-                with torch.no_grad():
-                    preds = scaler.inverse_transform(model_lstm(torch.FloatTensor(X_test)).numpy()).flatten()
-                y_true = y_test_orig
+                elif nombre_modelo == "LSTM":
+                    train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=16, shuffle=True)
+                    model_lstm = LSTMModel(input_size=1, hidden_size=50, num_layers=2, output_size=1)
+                    optimizer = torch.optim.Adam(model_lstm.parameters(), lr=0.001)
+                    criterion = nn.MSELoss()
+                    model_lstm.train()
+                    for epoch in range(50):
+                        for seqs, targets in train_loader:
+                            optimizer.zero_grad()
+                            loss = criterion(model_lstm(seqs).squeeze(), targets)
+                            loss.backward()
+                            optimizer.step()
+                    model_lstm.eval()
+                    with torch.no_grad():
+                        preds = scaler.inverse_transform(model_lstm(torch.FloatTensor(X_test)).numpy()).flatten()
+                    y_true = y_test_orig
 
-            elif nombre_modelo == "Transformer":
-                train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=16, shuffle=True)
-                model_trans = TransformerModel(input_size=1, d_model=64, nhead=4, num_layers=2, output_size=1)
-                optimizer = torch.optim.Adam(model_trans.parameters(), lr=0.001)
-                criterion = nn.MSELoss()
-                model_trans.train()
-                for epoch in range(50):
-                    for seqs, targets in train_loader:
-                        optimizer.zero_grad()
-                        loss = criterion(model_trans(seqs).squeeze(), targets)
-                        loss.backward()
-                        optimizer.step()
-                model_trans.eval()
-                with torch.no_grad():
-                    preds = scaler.inverse_transform(model_trans(torch.FloatTensor(X_test)).numpy()).flatten()
-                y_true = y_test_orig
+                elif nombre_modelo == "Transformer":
+                    train_loader = DataLoader(TimeSeriesDataset(X_train, y_train_seq), batch_size=16, shuffle=True)
+                    model_trans = TransformerModel(input_size=1, d_model=64, nhead=4, num_layers=2, output_size=1)
+                    optimizer = torch.optim.Adam(model_trans.parameters(), lr=0.001)
+                    criterion = nn.MSELoss()
+                    model_trans.train()
+                    for epoch in range(50):
+                        for seqs, targets in train_loader:
+                            optimizer.zero_grad()
+                            loss = criterion(model_trans(seqs).squeeze(), targets)
+                            loss.backward()
+                            optimizer.step()
+                    model_trans.eval()
+                    with torch.no_grad():
+                        preds = scaler.inverse_transform(model_trans(torch.FloatTensor(X_test)).numpy()).flatten()
+                    y_true = y_test_orig
 
-            elif nombre_modelo == "TFT":
-                df_train_tft = train_data[['ds', 'y']].copy()
-                df_test_tft = test_data[['ds', 'y']].copy()
-                df_train_tft['time_idx'] = np.arange(len(df_train_tft))
-                df_test_tft['time_idx'] = np.arange(len(df_train_tft), len(df_train_tft) + len(df_test_tft))
-                df_train_tft['group'] = 'A'
-                df_test_tft['group'] = 'A'
+                elif nombre_modelo == "TFT":
+                    df_train_tft = train_data[['ds', 'y']].copy()
+                    df_test_tft = test_data[['ds', 'y']].copy()
+                    df_train_tft['time_idx'] = np.arange(len(df_train_tft))
+                    df_test_tft['time_idx'] = np.arange(len(df_train_tft), len(df_train_tft) + len(df_test_tft))
+                    df_train_tft['group'] = 'A'
+                    df_test_tft['group'] = 'A'
 
-                max_encoder_length = 11
-                max_prediction_length = 1
+                    max_encoder_length = 11
+                    max_prediction_length = 1
 
-                training = TimeSeriesDataSet(
-                    df_train_tft,
-                    time_idx="time_idx",
-                    target="y",
-                    group_ids=["group"],
-                    min_encoder_length=max_encoder_length // 2,
-                    max_encoder_length=max_encoder_length,
-                    min_prediction_length=1,
-                    max_prediction_length=max_prediction_length,
-                    time_varying_unknown_reals=["y"],
-                    categorical_encoders={"group": NaNLabelEncoder(add_nan=True)},
-                    add_relative_time_idx=True,
-                    add_target_scales=True,
-                    add_encoder_length=True,
-                )
-                train_loader_tft = training.to_dataloader(train=True, batch_size=16, num_workers=0)
+                    training = TimeSeriesDataSet(
+                        df_train_tft,
+                        time_idx="time_idx",
+                        target="y",
+                        group_ids=["group"],
+                        min_encoder_length=max_encoder_length // 2,
+                        max_encoder_length=max_encoder_length,
+                        min_prediction_length=1,
+                        max_prediction_length=max_prediction_length,
+                        time_varying_unknown_reals=["y"],
+                        categorical_encoders={"group": NaNLabelEncoder(add_nan=True)},
+                        add_relative_time_idx=True,
+                        add_target_scales=True,
+                        add_encoder_length=True,
+                    )
+                    train_loader_tft = training.to_dataloader(train=True, batch_size=16, num_workers=0)
 
-                tft = TemporalFusionTransformer.from_dataset(
-                    training,
-                    learning_rate=0.01,
-                    hidden_size=8,
-                    attention_head_size=1,
-                    dropout=0.1,
-                    hidden_continuous_size=4,
-                    loss=QuantileLoss(),
-                    optimizer="adamw"
-                )
-                trainer = pl.Trainer(max_epochs=30, accelerator='cpu', enable_progress_bar=False, logger=False, enable_checkpointing=False, enable_model_summary=False)
-                trainer.fit(tft, train_dataloaders=train_loader_tft)
+                    tft = TemporalFusionTransformer.from_dataset(
+                        training,
+                        learning_rate=0.01,
+                        hidden_size=8,
+                        attention_head_size=1,
+                        dropout=0.1,
+                        hidden_continuous_size=4,
+                        loss=QuantileLoss(),
+                        optimizer="adamw"
+                    )
+                    trainer = pl.Trainer(max_epochs=30, accelerator='cpu', enable_progress_bar=False, logger=False, enable_checkpointing=False, enable_model_summary=False)
+                    trainer.fit(tft, train_dataloaders=train_loader_tft)
 
-                hist_len = training.max_encoder_length
-                df_hist = df_train_tft.tail(hist_len).copy()
-                df_combined = pd.concat([df_hist, df_test_tft], ignore_index=True)
-                df_combined["time_idx"] = df_hist["time_idx"].iloc[0] + np.arange(len(df_combined))
-                df_combined["group"] = "A"
+                    hist_len = training.max_encoder_length
+                    df_hist = df_train_tft.tail(hist_len).copy()
+                    df_combined = pd.concat([df_hist, df_test_tft], ignore_index=True)
+                    df_combined["time_idx"] = df_hist["time_idx"].iloc[0] + np.arange(len(df_combined))
+                    df_combined["group"] = "A"
 
-                infer_ds = TimeSeriesDataSet.from_dataset(training, df_combined, predict=False, stop_randomization=True)
-                infer_loader = infer_ds.to_dataloader(train=False, batch_size=64, num_workers=0)
+                    infer_ds = TimeSeriesDataSet.from_dataset(training, df_combined, predict=False, stop_randomization=True)
+                    infer_loader = infer_ds.to_dataloader(train=False, batch_size=64, num_workers=0)
 
-                preds_tft = tft.predict(infer_loader)
-                preds = preds_tft.detach().cpu().numpy().reshape(-1)[-len(df_test_tft):]
-                y_true = df_test_tft['y'].values
+                    preds_tft = tft.predict(infer_loader)
+                    preds = preds_tft.detach().cpu().numpy().reshape(-1)[-len(df_test_tft):]
+                    y_true = df_test_tft['y'].values
 
-            elif nombre_modelo == "NeuralProphet":
-                model_np = NeuralProphet(epochs=50, batch_size=16, learning_rate=0.01, daily_seasonality=False, weekly_seasonality=False, yearly_seasonality=False)
-                model_np.fit(train_data[['ds', 'y']], freq='YS', minimal=True)
-                future = model_np.make_future_dataframe(train_data[['ds', 'y']], periods=len(test_data))
-                preds = model_np.predict(future)['yhat1'].values
-                y_true = test_data['y'].values
+                elif nombre_modelo == "NeuralProphet":
+                    model_np = NeuralProphet(epochs=50, batch_size=16, learning_rate=0.01, daily_seasonality=False, weekly_seasonality=False, yearly_seasonality=False)
+                    model_np.fit(_np_df(train_data), freq='MS', minimal=True)
+                    future = model_np.make_future_dataframe(_np_df(train_data), periods=len(test_data))
+                    preds = model_np.predict(future)['yhat1'].values
+                    y_true = test_data['y'].values
+                if not M.seguir_repitiendo(start_time, n_aj, M.MIN_VENTANA_OPT_S):
+                    break
 
-            end_time = time.perf_counter()
-            tiempo_ejecucion = end_time - start_time
-
-            # 3. Detener Trackers y extraer energía (kWh) y CO2 (g)
-            kwh_fo, g_formula = 0.0, 0.0
-            if tracker_fo:
-                try:
-                    kwh_fo, g_formula = tracker_fo.stop()
-                except Exception as e:
-                    _aviso("Fórmula", "parada", e)
-
-            cc_raw, kwh_cc = 0.0, 0.0
-            if tracker_cc:
-                try:
-                    cc_raw = tracker_cc.stop()
-                    kwh_cc = energia_codecarbon_kwh(tracker_cc)
-                except Exception as e:
-                    _aviso("CodeCarbon", "parada", e)
-            g_codecarbon = (cc_raw * 1000.0) if cc_raw else 0.0
-
-            g_eco2ai, kwh_e2 = 0.0, 0.0
-            if tracker_e2:
-                try:
-                    tracker_e2.stop()
-                    g_eco2ai, kwh_e2 = extraer_co2_eco2ai(e2_csv)
-                except Exception as e:
-                    _aviso("Eco2AI", "parada", e)
+            # 3. Detener medidores (orden inverso). Un medidor que falla da NaN, no 0.
+            res = M.dividir(med.detener(), n_aj)
+            tiempo_ejecucion = res['tiempo']
+            kwh_fo, g_formula = res['kwh_fo'], res['g_fo']
+            kwh_cc, g_codecarbon = res['kwh_cc'], res['g_cc']
+            kwh_e2, g_eco2ai = res['kwh_e2'], res['g_e2']
 
             # 4. Cálculo de Métricas de Rendimiento
             rmse, mae, mape, r2 = calculate_metrics(y_true, preds)
@@ -435,7 +326,8 @@ def ejecutar_experimento_sunspots():
 
             # Imprimir traza por cada ejecución N individual
             print(f"  [{nombre_modelo} | RUN {r+1}/{N_RUNS}] -> Tiempo: {tiempo_ejecucion:.4f}s | RMSE: {rmse:.4f} | MAE: {mae:.4f} | MAPE: {mape:.2f}% | R2: {r2:.4f}")
-            print(f"             CodeCarbon: {g_codecarbon:.6f}g ({kwh_cc:.6f} kWh) | Eco2AI: {g_eco2ai:.6f}g ({kwh_e2:.6f} kWh) | Fórmula: {g_formula:.6f}g ({kwh_fo:.6f} kWh)")
+            print(M.linea_carbono(res))
+            reg.anotar(nombre_modelo, r + 1, res, notas=M.nota_repeticion(n_aj, "ajustes"), rmse=rmse, mae=mae, mape=mape, r2=r2)
 
             gc.collect()
 

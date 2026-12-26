@@ -1,0 +1,23 @@
+# Datos (MIMIC-IV no puede publicarse: acuerdo de uso de PhysioNet)
+MIMIC-IV/
+mimic_*
+*.csv
+*ubyte*
+usps
+usps.t
+adult.data
+adult.test
+openml_cache/
+embeddings_n2d/
+*.npz
+*.pt
+# Resultados y registros
+resultados_csv/
+emissions_logs*/
+logs_noche/
+logs_slurm/
+lightning_logs/
+# Entornos
+.venv*/
+venv*/
+__pycache__/
