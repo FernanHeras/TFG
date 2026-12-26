@@ -1,6 +1,6 @@
 # Scripts del TFG: consumo energético y emisiones de CO₂ de modelos de aprendizaje automático
 
-**Autor:** Fernando Heras · **Tutora:** María Dolores Rodríguez Moreno
+**Autor:** Fernando Heras 
 
 Cada script entrena varios modelos sobre un conjunto de datos, con hiperparámetros fijos
 (`_base.py`) o buscándolos con Optuna (`_opt.py`, 10 pruebas). Hace 10 ejecuciones por modelo y
@@ -19,7 +19,7 @@ Ficheros comunes que usan los scripts anteriores:
 
 - `medidores.py`: los tres medidores y el registro de resultados en CSV.
 - `clasificacion_comun.py` y `clusterizacion_comun.py`: bucles comunes de cada tarea.
-- `embeddings_n2d.py`: calcula los embeddings N2D (autoencoder + UMAP). Hay que ejecutarlo antes que los scripts de clusterización.
+- `embeddings_n2d.py`: calcula los embeddings N2D (autoencoder + UMAP). Hay que ejecutarlo antes que los scripts de clusterización. Se usa para los datasets de clusterización 
 - `vinos_datos.py`: carga de los dos conjuntos de vino.
 
 ## Ejecución
@@ -32,7 +32,7 @@ resultados se guardan en `resultados_csv/`.
 python breast_cancer_base.py
 ```
 
-Librerías: Python 3.12 con scikit-learn 1.9.1, Optuna 5.0.0, CodeCarbon 3.3.1, Eco2AI 0.3.12 y
+Librerías utilizadas: Python 3.12 con scikit-learn 1.9.1, Optuna 5.0.0, CodeCarbon 3.3.1, Eco2AI 0.3.12 y
 pandas 2.3.3 (Eco2AI no funciona con pandas 3). Las series temporales y N2D necesitan también
 torch 2.14.1, statsmodels 0.15.0, NeuralProphet 0.4.2, pytorch-forecasting 1.8.0 y umap-learn 0.6.0.
 
@@ -40,7 +40,6 @@ torch 2.14.1, statsmodels 0.15.0, NeuralProphet 0.4.2, pytorch-forecasting 1.8.0
 
 - Breast Cancer y Digits vienen con scikit-learn; Sunspots y Mauna Loa, con statsmodels; MNIST se descarga de OpenML.
 - Adults y Wine Quality: UCI Machine Learning Repository. Fashion-MNIST: Zalando Research (CSV). USPS: Hull (1994), en formato LIBSVM.
-- **MIMIC-IV no se incluye ni puede publicarse** (acuerdo de uso de PhysioNet). Con acceso a MIMIC-IV 2.2, `mimiciv_clasif_base.py` construye la cohorte.
 
 Referencias: DeepDPM (Ronen, Finder y Freifeld, CVPR 2022) y N2D (McConville et al., ICPR 2020)
 para la clusterización; Gao et al. (2024), *Renal Failure* 46(1), 2316267, para MIMIC-IV.
