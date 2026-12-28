@@ -47,7 +47,7 @@ torch 2.14.1, statsmodels 0.15.0, NeuralProphet 0.4.2, pytorch-forecasting 1.8.0
 
 - Gao, T., Nong, Z., Luo, Y., Mo, M., Chen, Z., Yang, Z. y Pan, L. (2024). Machine learning-based prediction of in-hospital mortality for critically ill patients with sepsis-associated acute kidney injury. *Renal Failure*, 46(1), 2316267. https://doi.org/10.1080/0886022X.2024.2316267 — referencia de la tarea: mortalidad hospitalaria en UCI con AKI.
 - Johnson, A. E. W., Bulgarelli, L., Shen, L., Gayles, A., Shammout, A., Horng, S., Pollard, T. J., Hao, S., Moody, B., Gow, B., Lehman, L. H., Celi, L. A. y Mark, R. G. (2023). MIMIC-IV, a freely accessible electronic health record dataset. *Scientific Data*, 10, 1. https://doi.org/10.1038/s41597-022-01899-x
-- KDIGO Acute Kidney Injury Work Group (2012). KDIGO clinical practice guideline for acute kidney injury. *Kidney International Supplements*, 2(1), 1–138. — criterio de diuresis.
+
 
 **Conjuntos de imágenes**
 
