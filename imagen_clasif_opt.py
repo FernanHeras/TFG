@@ -11,7 +11,7 @@ Revisión 21/11/2026:
   - Medidores nuevos (CodeCarbon + Eco2AI + fórmula) en lugar de CarbonTracker e
     ImpactTracker. La fórmula cuenta la CPU de los procesos hijos (n_jobs=-1).
   - Ruta bajo RUTA_DATOS (antes C:\\Users\\Admin\\Desktop\\Fashion-MINST, con errata).
-  - N_RUNS = 10 (antes 2, con un comentario que decía 15).
+  - N_RUNS = 15 (N = 15), común a todo el TFG y definido en medidores.py.
   - Ya no modifica el modelo base en cada run (antes set_params sobre el mismo objeto).
 
 Revisión 11/12/2026: además de la exactitud se calcula el F1 macro en prueba (10 clases;

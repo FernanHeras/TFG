@@ -7,7 +7,7 @@ adults.ipynb. Los MODELOS, los OBJETIVOS de Optuna, la partición (20 % de prueb
 random_state=42, estratificada) y el escalado son exactamente los de los notebooks.
 Lo que cambia es solo la instrumentación, para que sea igual en todo el TFG:
   - medidores.py (Eco2AI cada 10 s, NaN si un medidor falla, CPU de procesos hijos)
-  - N_RUNS = 10 en todos (Breast Cancer tenía 5)
+  - N_RUNS = 15 en todos (N = 15, definido en medidores.py)
   - calentamiento descartado antes del primer run
   - en la modalidad base, ajustes de menos de 1 s se repiten dentro de la ventana
     hasta cubrirlo y se divide (medidores.MIN_VENTANA_BASE_S)

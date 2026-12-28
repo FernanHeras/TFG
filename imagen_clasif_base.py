@@ -4,7 +4,7 @@ Clasificación de imágenes Fashion-MNIST - MODELOS BASE.
 Revisión 21/11/2026:
   - Medidores desde medidores.py (mismo código que antes, pero en un solo sitio y
     con la fórmula contando también la CPU de los procesos hijos: RF usa n_jobs=-1).
-  - N_RUNS = 10 (antes 2), común a todo el TFG.
+  - N_RUNS = 15 (N = 15), común a todo el TFG y definido en medidores.py.
   - Si no encuentra el CSV, se PARA. Antes generaba imágenes aleatorias y seguía.
   - Salida con 8 decimales y un CSV con las columnas de la hoja Resultados.
 

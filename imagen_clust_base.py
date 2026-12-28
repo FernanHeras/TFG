@@ -3,7 +3,7 @@ Clusterización de imágenes Fashion-MNIST - MODELOS BASE.
 
 Revisión 21/11/2026:
   - Medidores nuevos (CodeCarbon + Eco2AI + fórmula) desde medidores.py.
-  - N_RUNS = 10 (antes 2, con un comentario que decía 15).
+  - N_RUNS = 15 (N = 15), común a todo el TFG y definido en medidores.py.
   - Ruta bajo RUTA_DATOS (antes C:\\Users\\Admin\\Desktop\\Fashion-MINST, con errata).
   - Si no encuentra el CSV, se PARA. Antes generaba imágenes aleatorias y seguía.
   - DBSCAN base con eps por la heurística del codo, sin búsqueda escondida.
