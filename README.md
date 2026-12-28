@@ -3,7 +3,7 @@
 **Autor:** Fernando Heras 
 
 Cada script entrena varios modelos sobre un conjunto de datos, con hiperparámetros fijos
-(`_base.py`) o buscándolos con Optuna (`_opt.py`, 15 pruebas). Hace 15 ejecuciones por modelo y
+(`_base.py`) o buscándolos con Optuna (`_opt.py`, 10 pruebas). Hace 15 ejecuciones por modelo y
 mide el tiempo, la energía (kWh) y las emisiones (g de CO₂) con tres herramientas a la vez:
 **CodeCarbon**, **Eco2AI** y una **fórmula** al estilo de Green Algorithms (TDP × uso de CPU + RAM).
 
