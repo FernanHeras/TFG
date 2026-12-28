@@ -55,9 +55,9 @@ _RUTA_DEFECTO = (os.path.dirname(os.path.abspath(__file__)) if EN_SERVIDOR
                  else r"C:\Users\UAH\Desktop\TFG-FERNANDO")
 RUTA_DATOS = os.environ.get("TFG_RUTA_DATOS", _RUTA_DEFECTO)
 
-# Número de ejecuciones independientes por modelo (mismo valor que el resto del TFG).
+# Número de ejecuciones independientes por modelo (N = 15).
 # Para una prueba rápida: variable de entorno TFG_N_RUNS=2
-N_RUNS = int(os.environ.get("TFG_N_RUNS", "10"))
+N_RUNS = int(os.environ.get("TFG_N_RUNS", "15"))
 
 # Pruebas por estudio de Optuna (mismo valor que el resto del TFG).
 N_TRIALS = int(os.environ.get("TFG_N_TRIALS", "10"))
