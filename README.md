@@ -11,7 +11,7 @@ mide el tiempo, la energía (kWh) y las emisiones (g de CO₂) con tres herramie
 
 | Tarea | Conjuntos de datos y scripts | Modelos | Métricas |
 | --- | --- | --- | --- |
-| Clasificación | Breast Cancer (`breast_cancer_*`), Digits (`digits_*`), Adults (`adults_*`), vino blanco y tinto (`vino_blanco_*`, `vino_tinto_*`), Fashion-MNIST (`imagen_clasif_*`), MIMIC-IV (`mimiciv_clasif_*`) | Árbol de decisión, Random Forest, SVM, MLP | Exactitud (entrenamiento y prueba), F1 y AUC (solo binarios) en prueba |
+| Clasificación | Breast Cancer (`breast_cancer_*`), Digits (`digits_*`), Adults (`adults_*`), vino blanco y tinto (`vino_blanco_*`, `vino_tinto_*`), Fashion-MNIST (`imagen_clasif_*`), MIMIC-IV (`mimiciv_clasif_*`) | Árbol de decisión, Random Forest, SVM, MLP | Exactitud (entrenamiento y prueba), F1 y AUC (solo para los que son binarios) en prueba |
 | Clusterización | Fashion-MNIST (`imagen_clust_*`), MNIST (`mnist_clust_*`), USPS (`usps_clust_*`), sobre embeddings N2D | K-Means, DBSCAN, Agglomerative, GMM | NMI, ARI, ACC |
 | Series temporales | Sunspots (`sunspots_*`), Mauna Loa (`maunaloa_*`), serie sintética (`sintetico_*`), hospital Guadalajara (pendiente) | ARIMA, LSTM, Transformer, TFT, NeuralProphet | RMSE, MAE, MAPE, R² |
 
