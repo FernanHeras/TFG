@@ -24,14 +24,6 @@ Ficheros comunes que usan los scripts anteriores:
 
 ## Ejecución
 
-Todos los ficheros tienen que estar en la misma carpeta. Los datos se buscan en `RUTA_DATOS`
-(en `medidores.py`) o en la carpeta que indique la variable de entorno `TFG_RUTA_DATOS`. Los
-resultados se guardan en `resultados_csv/`.
-
-```
-python breast_cancer_base.py
-```
-
 Librerías utilizadas: Python 3.12 con scikit-learn 1.9.1, Optuna 5.0.0, CodeCarbon 3.3.1, Eco2AI 0.3.12 y
 pandas 2.3.3 (Eco2AI no funciona con pandas 3). Las series temporales y N2D necesitan también
 torch 2.14.1, statsmodels 0.15.0, NeuralProphet 0.4.2, pytorch-forecasting 1.8.0 y umap-learn 0.6.0.
