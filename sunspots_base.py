@@ -6,7 +6,7 @@ entrenamiento, búsqueda de Optuna y evaluación es EXACTAMENTE el del notebook.
 Solo cambia la instrumentación, para que sea igual en todo el TFG:
   - medidores.py: CodeCarbon + Eco2AI (cada 10 s) + fórmula, mismo orden de
     arranque y parada, NaN en vez de 0 si un medidor falla
-  - N_RUNS y N_TRIALS comunes (10 y 10)
+  - N_RUNS y N_TRIALS comunes (15 y 10, en medidores.py)
   - calentamiento descartado antes del primer run
   - 8 decimales en pantalla y un CSV con las columnas de la hoja Resultados
   - opción TFG_MODELOS para ejecutar solo algunos modelos

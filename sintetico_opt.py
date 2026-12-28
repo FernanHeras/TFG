@@ -9,7 +9,7 @@ Solo cambia la instrumentación, para que sea igual en todo el TFG:
   - synthetic.ipynb no tenía celda optimizada: este script se ha construido desde
     sunspots.ipynb (celda 1) cambiando solo el generador de datos, la longitud
     de secuencia (30, como en el base del sintético) y la frecuencia diaria
-  - N_RUNS y N_TRIALS comunes (10 y 10)
+  - N_RUNS y N_TRIALS comunes (15 y 10, en medidores.py)
   - calentamiento descartado antes del primer run
   - 8 decimales en pantalla y un CSV con las columnas de la hoja Resultados
   - opción TFG_MODELOS para ejecutar solo algunos modelos
